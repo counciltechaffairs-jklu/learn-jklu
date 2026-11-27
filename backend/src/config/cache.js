@@ -1,10 +1,11 @@
 import 'dotenv/config';
+import zlib from 'node:zlib';
 import { LRUCache } from 'lru-cache';
 import Redis from 'ioredis';
 
 /**
- * 2-Tier High-Concurrency Cache (L1 In-Memory LRU + Optional L2 Redis)
- * with Singleflight Stampede Protection.
+ * Dual-Mode 2-Tier High-Concurrency Cache (L1 In-Memory LRU + L2 Upstash REST or Serverless-Safe ioredis)
+ * with Singleflight Stampede Protection & Gzip Compression.
  */
 const l1Cache = new LRUCache({
   max: 1500,
@@ -13,38 +14,64 @@ const l1Cache = new LRUCache({
 });
 
 const inFlightRequests = new Map();
+const localRateCounters = new Map();
+
+const CACHE_KEY_PREFIX = 'jklu:cache:';
+const MAX_REDIS_VALUE_BYTES = 512 * 1024;
+const GZIP_THRESHOLD_BYTES = 16 * 1024;
+const GZIP_PREFIX = 'gz:';
+
+const UPSTASH_URL = String(process.env.UPSTASH_REDIS_REST_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+const UPSTASH_TOKEN = String(process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+const useUpstash = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
+
+const REDIS_URL = String(process.env.REDIS_URL || '').trim();
+const IS_SERVERLESS = Boolean(
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
+);
+const IDLE_DISCONNECT_MS = Math.max(1000, Number(process.env.REDIS_IDLE_DISCONNECT_MS || 5000));
+const ERROR_COOLDOWN_MS = 60 * 1000;
 
 let redisClient = null;
 let redisConnected = false;
+let redisConnectPromise = null;
+let redisCooldownUntil = 0;
+let idleTimer = null;
+
 let cacheHits = 0;
 let l2RedisHits = 0;
 let cacheMisses = 0;
 let stampedesPrevented = 0;
 
-const REDIS_URL = String(process.env.REDIS_URL || '').trim();
-const MAX_REDIS_VALUE_BYTES = 512 * 1024; // 512KB max per key
-const CACHE_KEY_PREFIX = 'jklu:cache:';
-
-if (REDIS_URL) {
+if (!useUpstash && REDIS_URL) {
   try {
     redisClient = new Redis(REDIS_URL, {
-      maxRetriesPerRequest: 2,
-      enableReadyCheck: true,
-      lazyConnect: false,
+      lazyConnect: true,
+      maxRetriesPerRequest: 1,
+      enableReadyCheck: false,
+      enableOfflineQueue: false,
+      connectTimeout: 2500,
+      retryStrategy: () => null,
     });
 
-    redisClient.on('connect', async () => {
+    redisClient.on('ready', () => {
       redisConnected = true;
-      console.log('⚡ [Cache] Connected to Redis L2 Cache');
-      try {
-        await redisClient.config('SET', 'maxmemory-policy', 'allkeys-lru');
-      } catch {
-        // Managed Redis instances may restrict CONFIG SET; safe to ignore
-      }
+      redisCooldownUntil = 0;
+    });
+
+    redisClient.on('end', () => {
+      redisConnected = false;
+    });
+
+    redisClient.on('close', () => {
+      redisConnected = false;
     });
 
     redisClient.on('error', (err) => {
       redisConnected = false;
+      redisCooldownUntil = Date.now() + ERROR_COOLDOWN_MS;
       console.warn('⚠️ [Cache] Redis L2 warning (falling back to L1):', err.message);
     });
   } catch (err) {
@@ -52,28 +79,177 @@ if (REDIS_URL) {
   }
 }
 
-async function scanAndDeleteRedisPattern(pattern) {
-  if (!redisClient || !redisConnected) return;
-  let cursor = '0';
-  do {
-    const [nextCursor, keys] = await redisClient.scan(cursor, 'MATCH', pattern, 'COUNT', 200);
-    cursor = nextCursor;
-    if (Array.isArray(keys) && keys.length > 0) {
-      await redisClient.del(...keys);
+function touchIdleTimer() {
+  if (!IS_SERVERLESS || !redisClient) return;
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    if (redisClient && redisClient.status !== 'end') {
+      try {
+        redisClient.disconnect();
+      } catch {}
     }
-  } while (cursor !== '0');
+    redisConnected = false;
+  }, IDLE_DISCONNECT_MS);
+  idleTimer.unref();
+}
+
+async function ensureTcpReady() {
+  if (!redisClient) return false;
+  if (Date.now() < redisCooldownUntil) return false;
+  if (redisClient.status === 'ready') {
+    redisConnected = true;
+    touchIdleTimer();
+    return true;
+  }
+  if (redisConnectPromise) return redisConnectPromise;
+
+  redisConnectPromise = (async () => {
+    try {
+      await redisClient.connect();
+      redisConnected = redisClient.status === 'ready';
+      if (redisConnected) {
+        redisCooldownUntil = 0;
+        touchIdleTimer();
+      }
+      return redisConnected;
+    } catch {
+      redisConnected = false;
+      redisCooldownUntil = Date.now() + ERROR_COOLDOWN_MS;
+      try {
+        redisClient.disconnect();
+      } catch {}
+      return false;
+    } finally {
+      redisConnectPromise = null;
+    }
+  })();
+
+  return redisConnectPromise;
+}
+
+async function upstashCmd(args) {
+  if (!useUpstash || Date.now() < redisCooldownUntil) return { ok: false, result: null };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const resp = await fetch(UPSTASH_URL, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${UPSTASH_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(args),
+    });
+    if (!resp.ok) {
+      if (resp.status >= 500 || resp.status === 429) {
+        redisCooldownUntil = Date.now() + ERROR_COOLDOWN_MS;
+      }
+      return { ok: false, result: null };
+    }
+    const json = await resp.json();
+    if (json?.error) return { ok: false, result: null };
+    redisCooldownUntil = 0;
+    return { ok: true, result: json?.result ?? null };
+  } catch {
+    redisCooldownUntil = Date.now() + 15000;
+    return { ok: false, result: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function l2Get(fullKey) {
+  if (useUpstash) {
+    const r = await upstashCmd(['GET', fullKey]);
+    return r.ok ? r.result : null;
+  }
+  if (!(await ensureTcpReady())) return null;
+  try {
+    const val = await redisClient.get(fullKey);
+    touchIdleTimer();
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+async function l2SetEx(fullKey, ttlSeconds, value) {
+  if (useUpstash) {
+    await upstashCmd(['SET', fullKey, value, 'EX', ttlSeconds]);
+    return;
+  }
+  if (!(await ensureTcpReady())) return;
+  try {
+    await redisClient.set(fullKey, value, 'EX', ttlSeconds);
+    touchIdleTimer();
+  } catch {}
+}
+
+async function l2IncrWithTtl(fullKey, windowSec) {
+  if (useUpstash) {
+    const r = await upstashCmd(['INCR', fullKey]);
+    if (!r.ok || r.result === null) return null;
+    const count = Number(r.result);
+    if (count === 1) {
+      await upstashCmd(['EXPIRE', fullKey, windowSec]);
+    }
+    return count;
+  }
+  if (!(await ensureTcpReady())) return null;
+  try {
+    const results = await redisClient.multi().incr(fullKey).ttl(fullKey).exec();
+    const count = Number(results?.[0]?.[1] ?? 1);
+    const ttl = Number(results?.[1]?.[1] ?? -1);
+    if (count === 1 || ttl < 0) {
+      await redisClient.expire(fullKey, windowSec);
+    }
+    touchIdleTimer();
+    return count;
+  } catch {
+    return null;
+  }
+}
+
+async function scanAndDeleteRedisPattern(pattern) {
+  if (useUpstash) {
+    let cursor = '0';
+    do {
+      const r = await upstashCmd(['SCAN', cursor, 'MATCH', pattern, 'COUNT', 200]);
+      if (!r.ok || !Array.isArray(r.result)) break;
+      cursor = String(r.result[0] ?? '0');
+      const keys = Array.isArray(r.result[1]) ? r.result[1] : [];
+      if (keys.length > 0) await upstashCmd(['DEL', ...keys]);
+    } while (cursor !== '0');
+    return;
+  }
+  if (!(await ensureTcpReady())) return;
+  try {
+    let cursor = '0';
+    do {
+      const [nextCursor, keys] = await redisClient.scan(cursor, 'MATCH', pattern, 'COUNT', 200);
+      cursor = String(nextCursor ?? '0');
+      if (Array.isArray(keys) && keys.length > 0) {
+        await redisClient.del(...keys);
+      }
+    } while (cursor !== '0');
+    touchIdleTimer();
+  } catch {}
 }
 
 export async function flushRedisCache() {
   l1Cache.clear();
-  if (redisClient && redisConnected) {
-    try {
-      await scanAndDeleteRedisPattern(`${CACHE_KEY_PREFIX}*`);
-    } catch {}
-  }
+  try {
+    await scanAndDeleteRedisPattern(`${CACHE_KEY_PREFIX}*`);
+  } catch {}
 }
 
 export async function closeCache() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
   if (redisClient) {
     try {
       await redisClient.quit();
@@ -88,14 +264,12 @@ export async function closeCache() {
 }
 
 export async function getOrSetCache(key, ttlMs, fetcher) {
-  // 1. Check L1 In-Memory Cache (~0.02ms)
   const cachedL1 = l1Cache.get(key);
   if (cachedL1 !== undefined) {
     cacheHits++;
     return cachedL1;
   }
 
-  // 2. Singleflight Stampede Protection
   const existingPromise = inFlightRequests.get(key);
   if (existingPromise) {
     stampedesPrevented++;
@@ -104,21 +278,20 @@ export async function getOrSetCache(key, ttlMs, fetcher) {
 
   const promise = (async () => {
     try {
-      // 3. Check L2 Redis Cache if connected
-      if (redisClient && redisConnected) {
+      const rawL2 = await l2Get(`${CACHE_KEY_PREFIX}${key}`);
+      if (rawL2) {
         try {
-          const rawL2 = await redisClient.get(`${CACHE_KEY_PREFIX}${key}`);
-          if (rawL2) {
-            const parsed = JSON.parse(rawL2);
-            l1Cache.set(key, parsed, { ttl: ttlMs });
-            cacheHits++;
-            l2RedisHits++;
-            return parsed;
-          }
+          const jsonText = rawL2.startsWith(GZIP_PREFIX)
+            ? zlib.gunzipSync(Buffer.from(rawL2.slice(GZIP_PREFIX.length), 'base64')).toString('utf8')
+            : rawL2;
+          const parsed = JSON.parse(jsonText);
+          l1Cache.set(key, parsed, { ttl: ttlMs });
+          cacheHits++;
+          l2RedisHits++;
+          return parsed;
         } catch {}
       }
 
-      // 4. Cache Miss -> Fetch from DB
       cacheMisses++;
       const freshData = await fetcher();
 
@@ -129,15 +302,16 @@ export async function getOrSetCache(key, ttlMs, fetcher) {
 
       l1Cache.set(key, freshData, { ttl: ttlMs });
 
-      // Store in L2 Redis asynchronously if compact (< 120KB)
-      if (redisClient && redisConnected) {
+      if (useUpstash || redisClient) {
         try {
           const serialized = JSON.stringify(freshData);
-          if (Buffer.byteLength(serialized, 'utf8') <= MAX_REDIS_VALUE_BYTES) {
-            const ttlSeconds = Math.max(5, Math.min(300, Math.round(ttlMs / 1000)));
-            redisClient
-              .set(`${CACHE_KEY_PREFIX}${key}`, serialized, 'EX', ttlSeconds)
-              .catch(() => {});
+          const payload =
+            Buffer.byteLength(serialized, 'utf8') > GZIP_THRESHOLD_BYTES
+              ? GZIP_PREFIX + zlib.gzipSync(serialized, { level: 6 }).toString('base64')
+              : serialized;
+          if (Buffer.byteLength(payload, 'utf8') <= MAX_REDIS_VALUE_BYTES) {
+            const ttlSeconds = Math.max(5, Math.min(1800, Math.round(ttlMs / 1000)));
+            l2SetEx(`${CACHE_KEY_PREFIX}${key}`, ttlSeconds, payload).catch(() => {});
           }
         } catch {}
       }
@@ -155,10 +329,8 @@ export async function getOrSetCache(key, ttlMs, fetcher) {
 export function invalidateCachePrefix(prefix) {
   if (!prefix) {
     l1Cache.clear();
-    if (redisClient && redisConnected) {
-      // Only delete cache keys; preserve rate-limit keys (jklu:rl:*)
-      scanAndDeleteRedisPattern(`${CACHE_KEY_PREFIX}*`).catch(() => {});
-    }
+    // Only delete cache keys; preserve rate-limit keys (jklu:rl:*)
+    scanAndDeleteRedisPattern(`${CACHE_KEY_PREFIX}*`).catch(() => {});
     return;
   }
   for (const key of l1Cache.keys()) {
@@ -166,16 +338,23 @@ export function invalidateCachePrefix(prefix) {
       l1Cache.delete(key);
     }
   }
-  if (redisClient && redisConnected) {
-    scanAndDeleteRedisPattern(`${CACHE_KEY_PREFIX}${prefix}*`).catch(() => {});
-  }
+  scanAndDeleteRedisPattern(`${CACHE_KEY_PREFIX}${prefix}*`).catch(() => {});
 }
 
 export function getCacheMetrics() {
   const total = cacheHits + cacheMisses;
+  const l2Driver = useUpstash
+    ? 'upstash-rest'
+    : REDIS_URL
+      ? IS_SERVERLESS
+        ? 'ioredis-serverless'
+        : 'ioredis'
+      : 'none';
   return {
     l1Entries: l1Cache.size,
-    l2RedisConnected: redisConnected,
+    l2Driver,
+    l2Configured: Boolean(useUpstash || REDIS_URL),
+    l2RedisConnected: useUpstash ? Date.now() >= redisCooldownUntil : redisConnected,
     l2RedisHits,
     hits: cacheHits,
     misses: cacheMisses,
@@ -185,26 +364,11 @@ export function getCacheMetrics() {
   };
 }
 
-const localRateCounters = new Map();
-
 export async function checkRateLimitWindow(key, maxCount, windowSec) {
   const fullKey = `jklu:rl:${key}`;
-  if (redisClient && redisConnected) {
-    try {
-      const results = await redisClient
-        .multi()
-        .incr(fullKey)
-        .ttl(fullKey)
-        .exec();
-      const count = Number(results?.[0]?.[1] ?? 1);
-      const ttl = Number(results?.[1]?.[1] ?? -1);
-      if (count === 1 || ttl < 0) {
-        await redisClient.expire(fullKey, windowSec);
-      }
-      return count <= maxCount;
-    } catch {
-      // Fall back to in-memory counter if Redis temporarily errors
-    }
+  const l2Count = await l2IncrWithTtl(fullKey, windowSec);
+  if (l2Count !== null) {
+    return l2Count <= maxCount;
   }
 
   const now = Date.now();
