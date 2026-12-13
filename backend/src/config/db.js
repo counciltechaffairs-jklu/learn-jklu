@@ -52,12 +52,17 @@ export async function getDb() {
       const sslConfig = needsSsl
         ? { rejectUnauthorized, ...(customCa ? { ca: customCa } : {}) }
         : undefined;
+      const isServerless = Boolean(
+        process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY
+      );
+      const defaultPoolMax = isServerless ? (isSupabase ? 2 : 4) : isSupabase ? 5 : 20;
       const pool = new Pool({
         connectionString: poolConnectionString,
-        max: Number(process.env.PG_POOL_MAX || (isSupabase ? 6 : 20)),
-        idleTimeoutMillis: 15000,
+        max: Number(process.env.PG_POOL_MAX || defaultPoolMax),
+        idleTimeoutMillis: isServerless ? 4000 : 15000,
         connectionTimeoutMillis: 15000,
-        keepAlive: true,
+        allowExitOnIdle: isServerless,
+        keepAlive: !isServerless,
         keepAliveInitialDelayMillis: 10000,
         ...(sslConfig ? { ssl: sslConfig } : {}),
       });
@@ -73,20 +78,25 @@ export async function getDb() {
         isExternalPg: true,
         prisma: null,
         async query(sql, params = []) {
-          try {
-            const res = await pool.query(sql, params);
-            return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
-          } catch (err) {
-            const isReadOnly = /^\s*(SELECT|WITH)\b/i.test(String(sql || ''));
-            const isTransient =
-              /Connection terminated|ECONNRESET|ETIMEDOUT|Connection ended unexpectedly/i.test(
-                String(err?.message || '')
-              );
-            if (isReadOnly && isTransient) {
-              const retryRes = await pool.query(sql, params);
-              return { rows: retryRes.rows, rowCount: retryRes.rowCount ?? retryRes.rows.length };
+          const isReadOnly = /^\s*(SELECT|WITH)\b/i.test(String(sql || ''));
+          let attempt = 0;
+          while (true) {
+            try {
+              const res = await pool.query(sql, params);
+              return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
+            } catch (err) {
+              const msg = String(err?.message || '');
+              const isPoolExhausted = /EMAXCONNSESSION|max clients reached|too many clients/i.test(msg);
+              const isTransient =
+                isPoolExhausted ||
+                /Connection terminated|ECONNRESET|ETIMEDOUT|Connection ended unexpectedly/i.test(msg);
+              if (attempt < 2 && isTransient && (isReadOnly || isPoolExhausted)) {
+                attempt += 1;
+                await new Promise((r) => setTimeout(r, attempt * 300));
+                continue;
+              }
+              throw err;
             }
-            throw err;
           }
         },
         async exec(sql) {
