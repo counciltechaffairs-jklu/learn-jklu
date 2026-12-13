@@ -28,9 +28,18 @@ export async function getDb() {
       const isSupabase = /supabase\.(co|com)/i.test(databaseUrl);
       const needsSsl =
         isSupabase || /sslmode=require/i.test(databaseUrl) || process.env.PG_SSL === 'true';
-      const rejectUnauthorized = IS_PRODUCTION
-        ? process.env.PG_SSL_REJECT_UNAUTHORIZED !== 'false'
-        : process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true';
+      const customCa = process.env.PG_SSL_CA
+        ? String(process.env.PG_SSL_CA).replace(/\\n/g, '\n')
+        : undefined;
+      // Supabase's Supavisor pooler uses an internal CA not in Node's default bundle, so
+      // unless PG_SSL_CA or PG_SSL_REJECT_UNAUTHORIZED=true is explicitly provided, allow it.
+      const rejectUnauthorized = customCa
+        ? true
+        : isSupabase
+          ? process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true'
+          : IS_PRODUCTION
+            ? process.env.PG_SSL_REJECT_UNAUTHORIZED !== 'false'
+            : process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true';
       let poolConnectionString = databaseUrl;
       if (needsSsl && !rejectUnauthorized) {
         try {
@@ -40,6 +49,9 @@ export async function getDb() {
           poolConnectionString = parsed.toString();
         } catch {}
       }
+      const sslConfig = needsSsl
+        ? { rejectUnauthorized, ...(customCa ? { ca: customCa } : {}) }
+        : undefined;
       const pool = new Pool({
         connectionString: poolConnectionString,
         max: Number(process.env.PG_POOL_MAX || (isSupabase ? 6 : 20)),
@@ -47,7 +59,7 @@ export async function getDb() {
         connectionTimeoutMillis: 15000,
         keepAlive: true,
         keepAliveInitialDelayMillis: 10000,
-        ...(needsSsl ? { ssl: { rejectUnauthorized } } : {}),
+        ...(sslConfig ? { ssl: sslConfig } : {}),
       });
       pool.on('error', (err) => {
         console.error('⚠️ [PostgreSQL Pool] Unexpected idle client error:', err?.message || err);
