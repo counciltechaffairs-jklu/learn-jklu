@@ -250,16 +250,52 @@ export const GradebookExtrasPanel: React.FC<GradebookExtrasPanelProps> = ({
             </button>
           </div>
           {distData?.histogram ? (
-            <MetricBarHistogram
-              items={distData.histogram.map((b: any) => ({
-                id: b.label,
-                label: b.label,
-                value: b.count,
-                color: b.label === '0-39%' ? '#E04F33' : '#896ABD',
-              }))}
-              unitLabel="scores"
-              ariaLabel="Course grade distribution"
-            />
+            <div className="space-y-4">
+              <MetricBarHistogram
+                items={distData.histogram.map((b: any) => ({
+                  id: b.label,
+                  label: b.label,
+                  value: b.count,
+                  color: b.label === '0-39%' ? '#E04F33' : '#896ABD',
+                }))}
+                unitLabel="scores"
+                ariaLabel="Course grade distribution"
+              />
+              {Array.isArray(distData.assignments) && distData.assignments.length > 0 && (
+                <div className="overflow-x-auto border-t border-[#E5E2DC] pt-3">
+                  <table className="w-full text-left text-[11px] font-mono-tabular">
+                    <thead>
+                      <tr className="text-[#5C5B57] uppercase border-b border-[#E5E2DC]">
+                        <th className="py-1.5 pr-3">Task</th>
+                        <th className="py-1.5 px-2 text-right">Graded</th>
+                        <th className="py-1.5 px-2 text-right">Avg</th>
+                        <th className="py-1.5 px-2 text-right">Median</th>
+                        <th className="py-1.5 pl-2 text-right">Range</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {distData.assignments.map((a: any) => (
+                        <tr key={a.assignment_id} className="border-b border-[#EFECE6] last:border-b-0">
+                          <td className="py-1.5 pr-3 font-sans font-medium text-[#0A0A0C] truncate max-w-[180px]">
+                            {a.title}
+                          </td>
+                          <td className="py-1.5 px-2 text-right">{a.graded_count ?? 0}</td>
+                          <td className="py-1.5 px-2 text-right text-[#5B3B96]">
+                            {a.avg !== null && a.avg !== undefined ? `${a.avg}/${a.max_marks}` : '—'}
+                          </td>
+                          <td className="py-1.5 px-2 text-right">
+                            {a.median !== null && a.median !== undefined ? `${a.median}/${a.max_marks}` : '—'}
+                          </td>
+                          <td className="py-1.5 pl-2 text-right text-[#5C5B57]">
+                            {a.lowest !== null && a.highest !== null ? `${a.lowest}–${a.highest}` : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           ) : (
             <p className="text-xs text-[#5C5B57]">No graded submissions yet to plot histogram.</p>
           )}

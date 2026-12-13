@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { getDb, withTransaction } from '../config/db.js';
 import { parsePositiveInt, PUBLIC_BASE_URL } from '../config/env.js';
 import { requireAuth, requireProfessorOrAdmin, isFullAdminUser } from '../middleware/auth.js';
-import { createMemoryUpload } from '../middleware/uploads.js';
+import { attendanceCheckinLimiter, uploadLimiter } from '../middleware/rateLimiters.js';
+import { createMemoryUpload, detectSafeBufferMime } from '../middleware/uploads.js';
 import {
   getCourseStaffPermissions,
   getStudentEnrollment,
@@ -11,6 +13,7 @@ import {
 import {
   normalizeSectionName,
   parseSectionsList,
+  isUnrestrictedSections,
   resolvePostTargetsForStaff,
   canStaffAccessSection,
   canStaffMutateItem,
@@ -27,6 +30,7 @@ import {
 } from '../utils/security.js';
 import {
   notifyCourseAudience,
+  notifyCourseInstructors,
   notifyUser,
   renderNotificationEmailHtml,
   resolveFrontendAppUrl,
@@ -40,13 +44,13 @@ const ALLOWED_MODULE_EXT = new Set([
 ]);
 
 const moduleItemUpload = createMemoryUpload({
-  maxFileSizeMb: 25,
+  maxFileSizeMb: process.env.VERCEL ? 4 : 25,
   allowedExtensions: ALLOWED_MODULE_EXT,
   invalidTypeMessage: 'Unsupported material file type.',
 });
 
 const odProofUpload = createMemoryUpload({
-  maxFileSizeMb: 10,
+  maxFileSizeMb: process.env.VERCEL ? 4 : 10,
   allowedExtensions: ['.pdf', '.png', '.jpg', '.jpeg'],
   invalidTypeMessage: 'OD proof must be PDF, PNG, or JPG.',
 });
@@ -83,14 +87,25 @@ async function recomputeOfferingAttendance(db, offeringId) {
     presentByStudent.set(key, (presentByStudent.get(key) || 0) + 1);
   }
 
+  const updateIds = [];
+  const updatePcts = [];
   for (const e of enrRes.rows) {
     if (!e.student_id) continue;
     const secKey = normalizeSectionName(e.section || 'Sec A').toLowerCase();
     const total = sessCountBySec.get(secKey) || 0;
     if (total <= 0) continue;
     const present = presentByStudent.get(`${Number(e.student_id)}:${secKey}`) || 0;
-    const pct = Number(((present / total) * 100).toFixed(1));
-    await db.query('UPDATE course_enrollments SET attendance_pct = $1 WHERE id = $2', [pct, e.id]);
+    updateIds.push(Number(e.id));
+    updatePcts.push(Number(((present / total) * 100).toFixed(1)));
+  }
+  if (updateIds.length > 0) {
+    await db.query(
+      `UPDATE course_enrollments ce
+       SET attendance_pct = v.pct
+       FROM (SELECT unnest($1::int[]) AS id, unnest($2::numeric[]) AS pct) v
+       WHERE ce.id = v.id`,
+      [updateIds, updatePcts]
+    );
   }
 }
 
@@ -168,7 +183,7 @@ router.get('/classroom/offerings/:id/modules', requireAuth, async (req, res) => 
         target_sections: targetSections,
         is_locked: locked,
         can_edit: isStaff && !simulateStudent
-          ? canStaffMutateItem(perms, targetSections, m.created_by, req.user.id)
+          ? canStaffMutateItem(perms, targetSections, m.created_by, req.user.id, 'announce')
           : false,
         items: itemsByMod.get(Number(m.id)) || [],
       };
@@ -221,6 +236,22 @@ router.post('/classroom/offerings/:id/modules', requireAuth, async (req, res) =>
       req.user.id,
     ]
   );
+
+  if (!unlockIso || new Date(unlockIso) <= new Date()) {
+    const offMeta = await getOfferingCourseMeta(db, offeringId);
+    const cCode = offMeta?.courseCode || 'COURSE';
+    await notifyCourseAudience({
+      db,
+      offeringId,
+      targetSections: targetRes.sections,
+      eventType: 'MODULE_CREATED',
+      title: `${cCode}: New Study Module — ${title.slice(0, 120)}`,
+      body: `${req.user.name} added a new module in Modules & Resources.`,
+      linkPath: `/classroom/${offeringId}?tab=materials`,
+      actorUserId: req.user.id,
+    });
+  }
+
   res.status(201).json({ message: 'Module created.', module: { ...ins.rows[0], items: [] } });
 });
 
@@ -234,7 +265,7 @@ router.patch('/classroom/modules/:id', requireAuth, async (req, res) => {
   }
   const mod = modRes.rows[0];
   const perms = await getCourseStaffPermissions(db, Number(mod.offering_id), req.user);
-  if (!canStaffMutateItem(perms, mod.target_sections, mod.created_by, req.user.id)) {
+  if (!canStaffMutateItem(perms, mod.target_sections, mod.created_by, req.user.id, 'announce')) {
     res.status(403).json({ detail: 'Read-only: cannot edit this module.' });
     return;
   }
@@ -258,7 +289,7 @@ router.delete('/classroom/modules/:id', requireAuth, async (req, res) => {
   }
   const mod = modRes.rows[0];
   const perms = await getCourseStaffPermissions(db, Number(mod.offering_id), req.user);
-  if (!canStaffMutateItem(perms, mod.target_sections, mod.created_by, req.user.id)) {
+  if (!canStaffMutateItem(perms, mod.target_sections, mod.created_by, req.user.id, 'announce')) {
     res.status(403).json({ detail: 'Read-only: cannot delete this module.' });
     return;
   }
@@ -269,6 +300,7 @@ router.delete('/classroom/modules/:id', requireAuth, async (req, res) => {
 router.post(
   '/classroom/modules/:id/items',
   requireAuth,
+  uploadLimiter,
   moduleItemUpload.single('file'),
   async (req, res) => {
     const db = await getDb();
@@ -280,7 +312,7 @@ router.post(
     }
     const mod = modRes.rows[0];
     const perms = await getCourseStaffPermissions(db, Number(mod.offering_id), req.user);
-    if (!canStaffMutateItem(perms, mod.target_sections, mod.created_by, req.user.id)) {
+    if (!canStaffMutateItem(perms, mod.target_sections, mod.created_by, req.user.id, 'announce')) {
       res.status(403).json({ detail: 'Read-only: cannot add resources to this module.' });
       return;
     }
@@ -293,6 +325,7 @@ router.post(
 
     if (req.file) {
       const cleanName = path.basename(req.file.originalname || 'resource.bin').slice(0, 180);
+      const detected = detectSafeBufferMime(req.file.buffer, cleanName);
       const ins = await db.query(
         `INSERT INTO course_module_items (
            module_id, offering_id, title, item_type, file_name, file_mime, file_data, file_size, created_by
@@ -303,7 +336,7 @@ router.post(
           mod.offering_id,
           title.slice(0, 180),
           cleanName,
-          req.file.mimetype || 'application/octet-stream',
+          detected.mime,
           req.file.buffer,
           req.file.size,
           req.user.id,
@@ -341,7 +374,13 @@ router.post(
 router.get('/classroom/module-items/:id/file', requireAuth, async (req, res) => {
   const db = await getDb();
   const itemId = parsePositiveInt(req.params.id);
-  const itemRes = await db.query('SELECT * FROM course_module_items WHERE id = $1 LIMIT 1', [itemId]);
+  const itemRes = await db.query(
+    `SELECT cmi.*, cm.target_sections, cm.unlock_at
+     FROM course_module_items cmi
+     JOIN course_modules cm ON cm.id = cmi.module_id
+     WHERE cmi.id = $1 LIMIT 1`,
+    [itemId]
+  );
   if (itemRes.rowCount === 0) {
     res.status(404).json({ detail: 'Resource not found' });
     return;
@@ -351,22 +390,35 @@ router.get('/classroom/module-items/:id/file', requireAuth, async (req, res) => 
     getCourseStaffPermissions(db, Number(it.offering_id), req.user),
     getStudentEnrollment(db, Number(it.offering_id), req.user),
   ]);
-  if (!perms.is_admin && !perms.is_instructor && !perms.is_ta && !enrolled) {
+  const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
+  if (!isStaff && !enrolled) {
     res.status(403).json({ detail: 'Access denied.' });
     return;
+  }
+  if (!isStaff) {
+    if (it.unlock_at && new Date(it.unlock_at).getTime() > Date.now()) {
+      res.status(403).json({ detail: 'This module is currently locked until its scheduled unlock date.' });
+      return;
+    }
+    if (!canStudentViewTargets(enrolled?.section || 'Sec A', it.target_sections)) {
+      res.status(403).json({ detail: 'Resource belongs to another section.' });
+      return;
+    }
   }
   if (!it.file_data) {
     res.status(404).json({ detail: 'No binary file attached.' });
     return;
   }
-  const mime = it.file_mime || 'application/octet-stream';
-  const disp = mime === 'application/pdf' || mime.startsWith('image/') ? 'inline' : 'attachment';
-  res.setHeader('Content-Type', mime);
+  const fileBuf = Buffer.from(it.file_data);
+  const safe = detectSafeBufferMime(fileBuf, it.file_name);
+  const disp = safe.allowInline ? 'inline' : 'attachment';
+  res.setHeader('Content-Type', safe.mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader(
     'Content-Disposition',
     `${disp}; filename="${safeContentDispositionFilename(it.file_name || 'resource.bin')}"`
   );
-  res.send(Buffer.from(it.file_data));
+  res.send(fileBuf);
 });
 
 router.delete('/classroom/module-items/:id', requireAuth, async (req, res) => {
@@ -385,7 +437,7 @@ router.delete('/classroom/module-items/:id', requireAuth, async (req, res) => {
   }
   const it = itemRes.rows[0];
   const perms = await getCourseStaffPermissions(db, Number(it.offering_id), req.user);
-  if (!canStaffMutateItem(perms, it.target_sections, it.mod_creator, req.user.id)) {
+  if (!canStaffMutateItem(perms, it.target_sections, it.mod_creator, req.user.id, 'announce')) {
     res.status(403).json({ detail: 'Read-only: cannot delete module item.' });
     return;
   }
@@ -398,6 +450,20 @@ router.post('/classroom/module-items/:id/progress', requireAuth, async (req, res
   const itemId = parsePositiveInt(req.params.id);
   if (!itemId) {
     res.status(400).json({ detail: 'Invalid item ID' });
+    return;
+  }
+  const itemLookup = await db.query('SELECT offering_id FROM course_module_items WHERE id = $1 LIMIT 1', [itemId]);
+  if (itemLookup.rowCount === 0) {
+    res.status(404).json({ detail: 'Resource item not found' });
+    return;
+  }
+  const oid = Number(itemLookup.rows[0].offering_id);
+  const [perms, enrolled] = await Promise.all([
+    getCourseStaffPermissions(db, oid, req.user),
+    getStudentEnrollment(db, oid, req.user),
+  ]);
+  if (!perms.is_admin && !perms.is_instructor && !perms.is_ta && !enrolled) {
+    res.status(403).json({ detail: 'Access denied.' });
     return;
   }
   const existing = await db.query(
@@ -429,9 +495,17 @@ router.get('/classroom/offerings/:id/past-papers', requireAuth, async (req, res)
     res.status(400).json({ detail: 'Invalid offering ID' });
     return;
   }
-  const meta = await getOfferingCourseMeta(db, offeringId);
+  const [perms, enrolled, meta] = await Promise.all([
+    getCourseStaffPermissions(db, offeringId, req.user),
+    getStudentEnrollment(db, offeringId, req.user),
+    getOfferingCourseMeta(db, offeringId),
+  ]);
   if (!meta) {
     res.status(404).json({ detail: 'Course classroom not found' });
+    return;
+  }
+  if (!perms.is_admin && !perms.is_instructor && !perms.is_ta && !enrolled) {
+    res.status(403).json({ detail: 'Access denied.' });
     return;
   }
   const courseCode = String(meta.course_code || '').trim();
@@ -459,6 +533,10 @@ router.get('/classroom/offerings/:id/attendance/sessions', requireAuth, async (r
     return;
   }
   const sectionFilter = req.query.section && req.query.section !== 'ALL' ? String(req.query.section).trim() : null;
+  if (sectionFilter && !canStaffAccessSection(perms, sectionFilter)) {
+    res.status(403).json({ detail: `Read-only: you are not assigned to ${sectionFilter}.` });
+    return;
+  }
   const [sessRes, recRes] = await Promise.all([
     db.query(
       `SELECT * FROM attendance_sessions
@@ -481,17 +559,19 @@ router.get('/classroom/offerings/:id/attendance/sessions', requireAuth, async (r
     recBySess.get(sid).push(r);
   }
 
-  const sessions = sessRes.rows.map((s) => {
-    const recs = recBySess.get(Number(s.id)) || [];
-    return {
-      ...s,
-      can_edit: canStaffAccessSection(perms, s.section || 'Sec A'),
-      present_count: recs.filter((r) => r.status === 'PRESENT').length,
-      absent_count: recs.filter((r) => r.status === 'ABSENT').length,
-      od_count: recs.filter((r) => r.status === 'OD').length,
-      records: recs,
-    };
-  });
+  const sessions = sessRes.rows
+    .filter((s) => canStaffAccessSection(perms, s.section || 'Sec A'))
+    .map((s) => {
+      const recs = recBySess.get(Number(s.id)) || [];
+      return {
+        ...s,
+        can_edit: canStaffAccessSection(perms, s.section || 'Sec A'),
+        present_count: recs.filter((r) => r.status === 'PRESENT').length,
+        absent_count: recs.filter((r) => r.status === 'ABSENT').length,
+        od_count: recs.filter((r) => r.status === 'OD').length,
+        records: recs,
+      };
+    });
 
   res.json({ sessions });
 });
@@ -524,20 +604,33 @@ router.post('/classroom/offerings/:id/attendance/sessions', requireAuth, async (
   );
   const session = ins.rows[0];
 
-  if (markAllPresent) {
-    const enrRes = await db.query(
+  const [enrRes, approvedOdRes] = await Promise.all([
+    db.query(
       `SELECT id, student_id FROM course_enrollments
        WHERE offering_id = $1 AND LOWER(section) = LOWER($2) AND student_id IS NOT NULL`,
       [offeringId, section]
+    ),
+    db.query(
+      `SELECT DISTINCT student_id FROM od_leave_requests
+       WHERE offering_id = $1 AND LOWER(section) = LOWER($2) AND status = 'APPROVED'
+         AND from_date <= $3 AND to_date >= $3 AND student_id IS NOT NULL`,
+      [offeringId, section, sessionDate]
+    ),
+  ]);
+  const odStudentIds = new Set(approvedOdRes.rows.map((r) => Number(r.student_id)));
+  let recordsInserted = false;
+  for (const e of enrRes.rows) {
+    const hasOd = odStudentIds.has(Number(e.student_id));
+    if (!hasOd && !markAllPresent) continue;
+    await db.query(
+      `INSERT INTO attendance_records (session_id, student_id, enrollment_id, status, marked_via)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (session_id, student_id) DO NOTHING`,
+      [session.id, e.student_id, e.id, hasOd ? 'OD' : 'PRESENT', hasOd ? 'OD_APPROVED' : 'FACULTY']
     );
-    for (const e of enrRes.rows) {
-      await db.query(
-        `INSERT INTO attendance_records (session_id, student_id, enrollment_id, status, marked_via)
-         VALUES ($1, $2, $3, 'PRESENT', 'FACULTY')
-         ON CONFLICT (session_id, student_id) DO NOTHING`,
-        [session.id, e.student_id, e.id]
-      );
-    }
+    recordsInserted = true;
+  }
+  if (recordsInserted) {
     await recomputeOfferingAttendance(db, offeringId);
   }
 
@@ -585,18 +678,32 @@ router.post('/classroom/offerings/:id/attendance/checkin-pin', requireAuth, asyn
     res.status(403).json({ detail: 'Staff permission required.' });
     return;
   }
-  const section = normalizeSectionName(req.body?.section || 'Sec A');
+  let section = normalizeSectionName(req.body?.section || 'Sec A');
   if (!canStaffAccessSection(perms, section)) {
     res.status(403).json({ detail: 'Section outside your assigned teaching scope.' });
     return;
   }
   const durationSec = Math.min(300, Math.max(30, Number(req.body?.duration_seconds || 60)));
-  const pin = String(Math.floor(100000 + Math.random() * 900000));
+  const pin = String(crypto.randomInt(100000, 1000000));
   const expiresAt = new Date(Date.now() + durationSec * 1000).toISOString();
   const today = new Date().toISOString().slice(0, 10);
 
   let sessionId = parsePositiveInt(req.body?.session_id);
-  if (!sessionId) {
+  if (sessionId) {
+    const checkSess = await db.query(
+      'SELECT id, section FROM attendance_sessions WHERE id = $1 AND offering_id = $2 LIMIT 1',
+      [sessionId, offeringId]
+    );
+    if (checkSess.rowCount === 0) {
+      res.status(404).json({ detail: 'Attendance session not found for this classroom.' });
+      return;
+    }
+    section = normalizeSectionName(checkSess.rows[0].section || section);
+    if (!canStaffAccessSection(perms, section)) {
+      res.status(403).json({ detail: 'Session belongs to a section outside your assigned scope.' });
+      return;
+    }
+  } else {
     const existing = await db.query(
       'SELECT id FROM attendance_sessions WHERE offering_id = $1 AND LOWER(section) = LOWER($2) AND session_date = $3 ORDER BY id DESC LIMIT 1',
       [offeringId, section, today]
@@ -627,7 +734,7 @@ router.post('/classroom/offerings/:id/attendance/checkin-pin', requireAuth, asyn
   });
 });
 
-router.post('/classroom/attendance/checkin', requireAuth, async (req, res) => {
+router.post('/classroom/attendance/checkin', requireAuth, attendanceCheckinLimiter, async (req, res) => {
   const db = await getDb();
   const offeringId = parsePositiveInt(req.body?.offering_id);
   const pin = String(req.body?.pin || '').trim();
@@ -694,7 +801,13 @@ router.get('/classroom/offerings/:id/my-attendance', requireAuth, async (req, re
       [offeringId, req.user.id]
     ),
     db.query(
-      'SELECT * FROM od_leave_requests WHERE offering_id = $1 AND student_id = $2 ORDER BY created_at DESC',
+      `SELECT id, offering_id, student_id, student_name, student_email, section, leave_type,
+              from_date, to_date, reason, proof_url, proof_file_name,
+              (proof_file_data IS NOT NULL) AS has_proof_file,
+              status, reviewer_id, reviewer_name, reviewer_note, created_at, reviewed_at
+       FROM od_leave_requests
+       WHERE offering_id = $1 AND student_id = $2
+       ORDER BY created_at DESC`,
       [offeringId, req.user.id]
     ),
   ]);
@@ -720,13 +833,14 @@ router.get('/classroom/offerings/:id/my-attendance', requireAuth, async (req, re
     present_count: presentCount,
     total_sessions: totalCount,
     sessions: logs,
-    od_requests: odRes.rows.map((r) => ({ ...r, proof_file_data: undefined })),
+    od_requests: odRes.rows,
   });
 });
 
 router.post(
   '/classroom/offerings/:id/od-requests',
   requireAuth,
+  uploadLimiter,
   odProofUpload.single('proof'),
   async (req, res) => {
     const db = await getDb();
@@ -739,6 +853,27 @@ router.post(
     const { leave_type, from_date, to_date, reason, proof_url } = req.body;
     if (!from_date || !to_date || !reason || String(reason).trim().length < 5) {
       res.status(400).json({ detail: 'Dates and a clear reason (min 5 chars) are required.' });
+      return;
+    }
+    const fromParsed = new Date(String(from_date));
+    const toParsed = new Date(String(to_date));
+    if (Number.isNaN(fromParsed.getTime()) || Number.isNaN(toParsed.getTime())) {
+      res.status(400).json({ detail: 'Invalid from_date or to_date format.' });
+      return;
+    }
+    if (toParsed < fromParsed) {
+      res.status(400).json({ detail: 'to_date cannot be earlier than from_date.' });
+      return;
+    }
+    const proofUrlCheck = validateHttpsUrl(proof_url, { required: false, label: 'Proof URL' });
+    if (!proofUrlCheck.ok) {
+      res.status(400).json({ detail: proofUrlCheck.error });
+      return;
+    }
+
+    const proofDetected = req.file ? detectSafeBufferMime(req.file.buffer, req.file.originalname) : null;
+    if (req.file && !proofDetected?.allowInline) {
+      res.status(400).json({ detail: 'Uploaded proof file must be a valid PDF, PNG, JPEG, or WEBP.' });
       return;
     }
 
@@ -759,12 +894,28 @@ router.post(
         from_date,
         to_date,
         String(reason).trim().slice(0, 1500),
-        proof_url || null,
+        proofUrlCheck.value,
         req.file ? path.basename(req.file.originalname) : null,
-        req.file ? req.file.mimetype : null,
+        proofDetected ? proofDetected.mime : null,
         req.file ? req.file.buffer : null,
       ]
     );
+
+    const offMeta = await getOfferingCourseMeta(db, offeringId);
+    const cCode = offMeta?.courseCode || 'COURSE';
+    const cleanType = String(leave_type || 'OD').toUpperCase() === 'MEDICAL' ? 'MEDICAL' : 'OD';
+    await notifyCourseInstructors({
+      db,
+      offeringId,
+      section: enrollment.section || 'Sec A',
+      includeTAs: false,
+      type: 'OD_SUBMITTED',
+      title: `${cCode}: New ${cleanType} Request — ${req.user.name}`,
+      body: `${req.user.name} (${enrollment.section || 'Sec A'}) requested ${cleanType} leave (${from_date} to ${to_date}).`,
+      linkPath: `/classroom/${offeringId}?tab=attendance`,
+      emailSubject: `[${cCode}] New ${cleanType} Leave Request from ${req.user.name}`,
+    });
+
     res.status(201).json({ message: 'OD / Medical leave request submitted.', request: ins.rows[0] });
   }
 );
@@ -773,8 +924,8 @@ router.get('/classroom/offerings/:id/od-requests', requireAuth, async (req, res)
   const db = await getDb();
   const offeringId = parsePositiveInt(req.params.id);
   const perms = await getCourseStaffPermissions(db, offeringId, req.user);
-  if (!perms.can_grade && !perms.can_manage_course) {
-    res.status(403).json({ detail: 'Staff permission required.' });
+  if (!perms.can_manage_course) {
+    res.status(403).json({ detail: 'Only course professors or Admins can review OD / Medical leave requests.' });
     return;
   }
   const rowsRes = await db.query(
@@ -786,11 +937,13 @@ router.get('/classroom/offerings/:id/od-requests', requireAuth, async (req, res)
     [offeringId]
   );
   res.json({
-    requests: rowsRes.rows.map((r) => ({
-      ...r,
-      has_proof_file: Boolean(r.proof_file_name),
-      can_review: canStaffAccessSection(perms, r.section || 'Sec A'),
-    })),
+    requests: rowsRes.rows
+      .filter((r) => canStaffAccessSection(perms, r.section || 'Sec A'))
+      .map((r) => ({
+        ...r,
+        has_proof_file: Boolean(r.proof_file_name),
+        can_review: canStaffAccessSection(perms, r.section || 'Sec A'),
+      })),
   });
 });
 
@@ -804,20 +957,26 @@ router.get('/classroom/od-requests/:id/proof', requireAuth, async (req, res) => 
   }
   const r = rRes.rows[0];
   const perms = await getCourseStaffPermissions(db, Number(r.offering_id), req.user);
-  if (Number(r.student_id) !== Number(req.user.id) && !perms.can_grade && !perms.can_manage_course) {
-    res.status(403).json({ detail: 'Access denied.' });
+  const isOwner = Number(r.student_id) === Number(req.user.id);
+  const canProfAccess = perms.can_manage_course && canStaffAccessSection(perms, r.section || 'Sec A');
+  if (!isOwner && !canProfAccess) {
+    res.status(403).json({ detail: 'Access denied: restricted to the student owner or section professor.' });
     return;
   }
   if (!r.proof_file_data) {
     res.status(404).json({ detail: 'No proof file uploaded.' });
     return;
   }
-  res.setHeader('Content-Type', r.proof_file_mime || 'application/pdf');
+  const proofBuf = Buffer.from(r.proof_file_data);
+  const safe = detectSafeBufferMime(proofBuf, r.proof_file_name);
+  const disp = safe.allowInline ? 'inline' : 'attachment';
+  res.setHeader('Content-Type', safe.mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader(
     'Content-Disposition',
-    `inline; filename="${safeContentDispositionFilename(r.proof_file_name || 'od_proof.pdf')}"`
+    `${disp}; filename="${safeContentDispositionFilename(r.proof_file_name || 'od_proof.pdf')}"`
   );
-  res.send(Buffer.from(r.proof_file_data));
+  res.send(proofBuf);
 });
 
 router.patch('/classroom/od-requests/:id', requireAuth, async (req, res) => {
@@ -838,8 +997,8 @@ router.patch('/classroom/od-requests/:id', requireAuth, async (req, res) => {
   const odr = rRes.rows[0];
   const offeringId = Number(odr.offering_id);
   const perms = await getCourseStaffPermissions(db, offeringId, req.user);
-  if (!perms.can_grade || !canStaffAccessSection(perms, odr.section || 'Sec A')) {
-    res.status(403).json({ detail: 'Not authorized to review OD request for this section.' });
+  if (!perms.can_manage_course || !canStaffAccessSection(perms, odr.section || 'Sec A')) {
+    res.status(403).json({ detail: 'Only course professors for this section or Admins can approve/reject OD requests.' });
     return;
   }
   const status = String(req.body?.status || '').toUpperCase();
@@ -870,15 +1029,15 @@ router.patch('/classroom/od-requests/:id', requireAuth, async (req, res) => {
     await recomputeOfferingAttendance(db, offeringId);
   }
 
-  void notifyUser({
+  await notifyUser({
     db,
     userId: odr.student_id,
     email: odr.student_email,
     offeringId,
     type: 'OD_REVIEWED',
     title: `${odr.course_code}: ${odr.leave_type} Request ${status}`,
-    body: `Your ${odr.leave_type} request (${odr.from_date} to ${odr.to_date}) was ${status.toLowerCase()} by ${req.user.name}.`,
-    linkPath: `/classroom?offeringId=${offeringId}`,
+    body: `Your ${odr.leave_type} request (${odr.from_date} to ${odr.to_date}) was ${status.toLowerCase()} by ${req.user.name}.${req.body?.reviewer_note ? ` Note: ${req.body.reviewer_note}` : ''}`,
+    linkPath: `/classroom/${offeringId}?tab=attendance`,
     emailSubject: `[${odr.course_code}] ${odr.leave_type} Leave ${status}`,
   });
 
@@ -957,6 +1116,19 @@ router.post('/classroom/offerings/:id/section-change-request', requireAuth, asyn
     res.status(400).json({ detail: 'Choose a valid target section (e.g. Sec B).' });
     return;
   }
+  const currentSec = enrollment.section || 'Sec A';
+  if (requestedSection.toLowerCase() === currentSec.toLowerCase()) {
+    res.status(400).json({ detail: `You are already in ${currentSec}.` });
+    return;
+  }
+  const dup = await db.query(
+    `SELECT id FROM classroom_requests WHERE offering_id = $1 AND student_id = $2 AND request_type = 'SECTION_CHANGE' AND status = 'PENDING' LIMIT 1`,
+    [offeringId, req.user.id]
+  );
+  if (dup.rowCount > 0) {
+    res.status(409).json({ detail: 'You already have a pending section-change request for this course.' });
+    return;
+  }
   const ins = await db.query(
     `INSERT INTO classroom_requests (
        offering_id, student_id, student_name, student_email, request_type, current_section, requested_section, reason
@@ -966,17 +1138,36 @@ router.post('/classroom/offerings/:id/section-change-request', requireAuth, asyn
       req.user.id,
       req.user.name,
       req.user.email,
-      enrollment.section || 'Sec A',
+      currentSec,
       requestedSection,
       String(req.body?.reason || '').trim().slice(0, 800),
     ]
   );
+  const offMeta = await getOfferingCourseMeta(db, offeringId);
+  const cCode = offMeta?.courseCode || 'COURSE';
+  await notifyCourseInstructors({
+    db,
+    offeringId,
+    includeTAs: false,
+    type: 'CLASSROOM_REQUEST',
+    title: `${cCode}: Section Transfer Request — ${req.user.name}`,
+    body: `${req.user.name} (${currentSec}) requested transfer to ${requestedSection}.`,
+    linkPath: `/classroom/${offeringId}?tab=people`,
+  });
   res.status(201).json({ message: `Requested transfer to ${requestedSection}.`, request: ins.rows[0] });
 });
 
 router.post('/classroom/offerings/:id/enrollment-request', requireAuth, async (req, res) => {
   const db = await getDb();
   const offeringId = parsePositiveInt(req.params.id);
+  const offRes = await db.query(
+    'SELECT id, is_released, course_code FROM course_offerings WHERE id = $1 LIMIT 1',
+    [offeringId]
+  );
+  if (offRes.rowCount === 0 || !offRes.rows[0].is_released) {
+    res.status(404).json({ detail: 'Course classroom not found or not released yet.' });
+    return;
+  }
   const enrollment = await getStudentEnrollment(db, offeringId, req.user);
   if (enrollment) {
     res.status(409).json({ detail: 'You are already enrolled in this classroom.' });
@@ -1004,7 +1195,59 @@ router.post('/classroom/offerings/:id/enrollment-request', requireAuth, async (r
       String(req.body?.reason || 'Late registration / elective request').trim().slice(0, 800),
     ]
   );
+  const cCode = offRes.rows[0].course_code || 'COURSE';
+  await notifyCourseInstructors({
+    db,
+    offeringId,
+    includeTAs: false,
+    type: 'CLASSROOM_REQUEST',
+    title: `${cCode}: Enrollment Request — ${req.user.name}`,
+    body: `${req.user.name} requested enrollment (${requestedSection === 'ALL' ? 'Sec A' : requestedSection}).`,
+    linkPath: `/classroom/${offeringId}?tab=people`,
+  });
   res.status(201).json({ message: 'Enrollment request sent to course faculty.', request: ins.rows[0] });
+});
+
+router.get('/classroom/offerings/:id/my-requests', requireAuth, async (req, res) => {
+  const db = await getDb();
+  const offeringId = parsePositiveInt(req.params.id);
+  if (!offeringId) {
+    res.status(400).json({ detail: 'Invalid offering ID' });
+    return;
+  }
+  const rows = await db.query(
+    `SELECT id, offering_id, request_type, current_section, requested_section, reason,
+            status, reviewer_note, created_at, reviewed_at
+     FROM classroom_requests
+     WHERE offering_id = $1 AND student_id = $2
+     ORDER BY created_at DESC`,
+    [offeringId, req.user.id]
+  );
+  res.json({ requests: rows.rows });
+});
+
+router.delete('/classroom/requests/:id', requireAuth, async (req, res) => {
+  const db = await getDb();
+  const reqId = parsePositiveInt(req.params.id);
+  if (!reqId) {
+    res.status(400).json({ detail: 'Invalid request ID' });
+    return;
+  }
+  const rRes = await db.query('SELECT id, student_id, status FROM classroom_requests WHERE id = $1 LIMIT 1', [reqId]);
+  if (rRes.rowCount === 0) {
+    res.status(404).json({ detail: 'Request not found' });
+    return;
+  }
+  if (Number(rRes.rows[0].student_id) !== Number(req.user.id)) {
+    res.status(403).json({ detail: 'You can only cancel your own requests.' });
+    return;
+  }
+  if (rRes.rows[0].status !== 'PENDING') {
+    res.status(400).json({ detail: 'Only pending requests can be cancelled.' });
+    return;
+  }
+  await db.query('DELETE FROM classroom_requests WHERE id = $1', [reqId]);
+  res.json({ message: 'Request cancelled.' });
 });
 
 router.get('/classroom/offerings/:id/requests', requireAuth, async (req, res) => {
@@ -1021,7 +1264,14 @@ router.get('/classroom/offerings/:id/requests', requireAuth, async (req, res) =>
      ORDER BY CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END, created_at DESC`,
     [offeringId]
   );
-  res.json({ requests: rows.rows });
+  res.json({
+    requests: rows.rows.filter((cr) => {
+      if (perms.can_manage_all_sections) return true;
+      const curOk = cr.current_section ? canStaffAccessSection(perms, cr.current_section) : true;
+      const reqOk = cr.requested_section ? canStaffAccessSection(perms, cr.requested_section) : true;
+      return curOk || reqOk;
+    }),
+  });
 });
 
 router.patch('/classroom/requests/:id', requireAuth, async (req, res) => {
@@ -1044,6 +1294,20 @@ router.patch('/classroom/requests/:id', requireAuth, async (req, res) => {
   const perms = await getCourseStaffPermissions(db, offeringId, req.user);
   if (!perms.can_manage_course) {
     res.status(403).json({ detail: 'Instructor permission required.' });
+    return;
+  }
+  if (!perms.can_manage_all_sections) {
+    const curAllowed = !cr.current_section || canStaffAccessSection(perms, cr.current_section);
+    const targetAllowed = !cr.requested_section || canStaffAccessSection(perms, cr.requested_section);
+    if (!curAllowed || !targetAllowed) {
+      res.status(403).json({
+        detail: `Section-scoped professors can only approve/reject requests strictly within their assigned sections (${perms.assigned_sections.join(', ')}).`,
+      });
+      return;
+    }
+  }
+  if (cr.status !== 'PENDING') {
+    res.status(409).json({ detail: `Request has already been ${cr.status.toLowerCase()}.` });
     return;
   }
   const status = String(req.body?.status || '').toUpperCase();
@@ -1085,15 +1349,15 @@ router.patch('/classroom/requests/:id', requireAuth, async (req, res) => {
     }
   }
 
-  void notifyUser({
+  await notifyUser({
     db,
     userId: cr.student_id,
     email: cr.student_email,
     offeringId,
     type: 'CLASSROOM_REQUEST',
     title: `${cr.course_code}: ${cr.request_type.replace('_', ' ')} ${status}`,
-    body: `Your request (${cr.requested_section || ''}) was ${status.toLowerCase()}.`,
-    linkPath: `/classroom?offeringId=${offeringId}`,
+    body: `Your request (${cr.requested_section || ''}) was ${status.toLowerCase()}.${req.body?.reviewer_note ? ` Note: ${req.body.reviewer_note}` : ''}`,
+    linkPath: `/classroom/${offeringId}?tab=people`,
     emailSubject: `[${cr.course_code}] Classroom Request ${status}`,
   });
 
@@ -1113,7 +1377,7 @@ router.post('/classroom/offerings/:id/clone', requireProfessorOrAdmin, async (re
       return { error: 403, detail: 'Only instructors or admins can clone a course offering.' };
     }
 
-    const joinCode = await generateUniqueJoinCode(client, src.course_code);
+    const joinCode = await generateUniqueJoinCode(client, { excludeCode: src.join_code });
     const insOff = await client.query(
       `INSERT INTO course_offerings (
          course_id, course_code, course_name, academic_session, programme, batch_year,
@@ -1430,16 +1694,55 @@ router.get('/classroom/offerings/:id/quizzes', requireAuth, async (req, res) => 
           : {}),
       }));
 
+      let myReview = null;
+      if (myAttempt?.status === 'SUBMITTED' && revealSolutions) {
+        const stuAnswers =
+          myAttempt.answers_json && typeof myAttempt.answers_json === 'object'
+            ? myAttempt.answers_json
+            : {};
+        myReview = rawQuestions.map((item) => {
+          const qId = String(item.id);
+          const stuAns = stuAnswers[qId];
+          const correctList = (item.correct_answers || []).map((x) => String(x).trim().toLowerCase());
+          let isCorrect = false;
+          if (item.question_type === 'MULTI_SELECT') {
+            const stuList = Array.isArray(stuAns)
+              ? stuAns.map((x) => String(x).trim().toLowerCase()).sort()
+              : [];
+            const sortedCorrect = [...correctList].sort();
+            isCorrect =
+              sortedCorrect.length > 0 &&
+              stuList.length === sortedCorrect.length &&
+              stuList.every((v, idx) => v === sortedCorrect[idx]);
+          } else {
+            const stuStr = String(stuAns || '').trim().toLowerCase();
+            isCorrect = Boolean(stuStr && (item.question_type === 'SHORT_ANSWER' ? correctList.includes(stuStr) : correctList[0] === stuStr));
+          }
+          return {
+            id: qId,
+            prompt: item.prompt,
+            selected: stuAns ?? null,
+            is_correct: isCorrect,
+            earned_marks: isCorrect ? Number(item.marks || 1) : 0,
+            max_marks: Number(item.marks || 1),
+            correct_answers: item.correct_answers,
+            explanation: item.explanation || null,
+          };
+        });
+      }
+
+      const { questions_json: _omittedQuestions, ...safeQuizRow } = q;
       return {
-        ...q,
+        ...safeQuizRow,
         target_sections: targetSections,
         questions_count: safeQuestions.length,
         questions: safeQuestions,
         my_attempt: myAttempt,
+        my_review: myReview,
         attempt_count: isStaff && !simulateStudent ? attempts.length : undefined,
         can_edit:
           isStaff && !simulateStudent
-            ? canStaffMutateItem(perms, targetSections, q.created_by, req.user.id)
+            ? canStaffMutateItem(perms, targetSections, q.created_by, req.user.id, 'announce')
             : false,
       };
     })
@@ -1530,21 +1833,21 @@ router.post('/classroom/offerings/:id/quizzes', requireAuth, async (req, res) =>
     details: `${cName}\nDuration: ${durationMinutes} mins · Max Marks: ${totalMarks}`,
     startIso: endsAtIso,
   });
-  void notifyCourseAudience({
+  await notifyCourseAudience({
     db,
     offeringId,
     targetSections: targetRes.sections,
     eventType: 'QUIZ_PUBLISHED',
     title: `${cCode}: Timed Quiz — ${title}`,
     body: `${questions.length} questions · ${durationMinutes} minutes · Auto-synced to Gradebook.`,
-    linkPath: `/classroom?offeringId=${offeringId}`,
+    linkPath: `/classroom/${offeringId}?tab=quizzes`,
     emailSubject: `[${cCode}] New Timed Quiz: ${title}`,
     emailHtml: renderNotificationEmailHtml({
       courseLabel: `${cCode} · ${cName}`,
       heading: title,
       body: `A new ${durationMinutes}-minute timed quiz (${questions.length} questions, ${totalMarks} marks) is live in Learn JKLU Classroom.\nCloses: ${new Date(endsAtIso).toLocaleString()}`,
       ctaLabel: 'Open Quiz Tab',
-      ctaUrl: `${appOrigin}/classroom?offeringId=${offeringId}`,
+      ctaUrl: `${appOrigin}/classroom/${offeringId}?tab=quizzes`,
       secondaryLabel: 'Add Closing Time to Google Calendar',
       secondaryUrl: gCalUrl,
     }),
@@ -1564,7 +1867,7 @@ router.delete('/classroom/quizzes/:id', requireAuth, async (req, res) => {
   }
   const q = qRes.rows[0];
   const perms = await getCourseStaffPermissions(db, Number(q.offering_id), req.user);
-  if (!canStaffMutateItem(perms, q.target_sections, q.created_by, req.user.id)) {
+  if (!canStaffMutateItem(perms, q.target_sections, q.created_by, req.user.id, 'announce')) {
     res.status(403).json({ detail: 'Read-only: cannot delete this quiz.' });
     return;
   }
@@ -1591,6 +1894,14 @@ router.post('/classroom/quizzes/:id/start', requireAuth, async (req, res) => {
   const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
   if (!isStaff && !enrollment) {
     res.status(403).json({ detail: 'Only enrolled students can attempt this quiz.' });
+    return;
+  }
+  if (!isStaff && quiz.is_published === false) {
+    res.status(403).json({ detail: 'This quiz is not published yet.' });
+    return;
+  }
+  if (!isStaff && quiz.starts_at && new Date() < new Date(quiz.starts_at)) {
+    res.status(400).json({ detail: 'Quiz has not opened yet.' });
     return;
   }
   if (!isStaff && !canStudentViewTargets(enrollment?.section || 'Sec A', quiz.target_sections)) {
@@ -1666,6 +1977,21 @@ router.post('/classroom/quiz-attempts/:id/submit', requireAuth, async (req, res)
 
   const qRes = await db.query('SELECT * FROM classroom_quizzes WHERE id = $1 LIMIT 1', [attempt.quiz_id]);
   const quiz = qRes.rows[0];
+  const [perms, enrollment] = await Promise.all([
+    getCourseStaffPermissions(db, Number(quiz.offering_id), req.user),
+    getStudentEnrollment(db, Number(quiz.offering_id), req.user),
+  ]);
+  const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
+
+  const startedMs = new Date(attempt.started_at || Date.now()).getTime();
+  const durEndMs = startedMs + Number(quiz.duration_minutes || 15) * 60000;
+  const hardEndMs = quiz.ends_at ? new Date(quiz.ends_at).getTime() : durEndMs;
+  const deadlineWithGraceMs = Math.min(durEndMs, hardEndMs) + 30000;
+  if (!isStaff && Date.now() > deadlineWithGraceMs) {
+    res.status(400).json({ detail: 'Quiz timer or submission window has expired.' });
+    return;
+  }
+
   const rawQuestions = Array.isArray(quiz.questions_json)
     ? quiz.questions_json
     : JSON.parse(quiz.questions_json || '[]');
@@ -1700,11 +2026,13 @@ router.post('/classroom/quiz-attempts/:id/submit', requireAuth, async (req, res)
     totalScore += earned;
     review.push({
       id: qId,
+      prompt: q.prompt,
+      selected: stuAns ?? null,
       is_correct: isCorrect,
       earned_marks: earned,
       max_marks: Number(q.marks || 1),
       ...(quiz.show_solutions_after !== false
-        ? { correct_answers: q.correct_answers, explanation: q.explanation }
+        ? { correct_answers: q.correct_answers, explanation: q.explanation || null }
         : {}),
     });
   }
@@ -1713,12 +2041,16 @@ router.post('/classroom/quiz-attempts/:id/submit', requireAuth, async (req, res)
   const upd = await db.query(
     `UPDATE classroom_quiz_attempts
      SET submitted_at = NOW(), answers_json = $1::jsonb, score = $2, status = 'SUBMITTED'
-     WHERE id = $3 RETURNING *`,
+     WHERE id = $3 AND status = 'IN_PROGRESS' RETURNING *`,
     [JSON.stringify(answers), totalScore, attemptId]
   );
+  if (upd.rowCount === 0) {
+    res.status(409).json({ detail: 'Quiz attempt was already submitted.' });
+    return;
+  }
 
-  // Auto-sync quiz score directly into assignment_submissions & ExcelMarksSheet!
-  if (quiz.assignment_id) {
+  // Auto-sync student quiz score directly into assignment_submissions & ExcelMarksSheet (skip for staff preview tests!)
+  if (quiz.assignment_id && (!isStaff || enrollment)) {
     const subUpd = await db.query(
       `INSERT INTO assignment_submissions (
          assignment_id, student_id, student_name, student_email, student_roll_no,
@@ -1763,7 +2095,8 @@ router.get('/classroom/student/overview', requireAuth, async (req, res) => {
        FROM course_enrollments ce
        JOIN course_offerings co ON co.id = ce.offering_id
        LEFT JOIN courses c ON c.id = co.course_id
-       WHERE ce.student_id = $1 OR LOWER(ce.student_email) = LOWER($2)`,
+       WHERE co.is_released = TRUE
+         AND (ce.student_id = $1 OR LOWER(ce.student_email) = LOWER($2))`,
       [req.user.id, req.user.email]
     ),
     db.query(
@@ -1772,7 +2105,7 @@ router.get('/classroom/student/overview', requireAuth, async (req, res) => {
     ),
   ]);
 
-  const token = signCalendarToken(req.user.id);
+  const token = signCalendarToken(req.user.id, req.user.token_version || 1);
   const icsUrl = `${PUBLIC_BASE_URL}/classroom/calendar/${token}.ics`;
   const googleSubscribeUrl = `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(
     icsUrl.replace(/^https?:\/\//i, 'webcal://')
@@ -1803,7 +2136,7 @@ router.get('/classroom/student/overview', requireAuth, async (req, res) => {
       [offIds]
     ),
     db.query(
-      `SELECT s.*, ca.offering_id
+      `SELECT s.id, s.assignment_id, s.marks_obtained, s.graded_at, ca.offering_id
        FROM assignment_submissions s
        JOIN classroom_assignments ca ON ca.id = s.assignment_id
        WHERE ca.offering_id = ANY($1::int[]) AND s.student_id = $2`,
@@ -1869,6 +2202,7 @@ router.get('/classroom/student/overview', requireAuth, async (req, res) => {
 router.get('/classroom/faculty/overview', requireAuth, async (req, res) => {
   const db = await getDb();
   const isFullAdmin = isFullAdminUser(req.user);
+  const isVerifiedAccount = Boolean(req.user.email_verified && req.user.id_verified);
   const offRes = isFullAdmin
     ? await db.query(
         `SELECT co.id, COALESCE(co.course_code, c.code) AS course_code, COALESCE(co.course_name, c.name) AS course_name
@@ -1880,8 +2214,8 @@ router.get('/classroom/faculty/overview', requireAuth, async (req, res) => {
          LEFT JOIN courses c ON c.id = co.course_id
          LEFT JOIN course_instructors ci ON ci.offering_id = co.id
          LEFT JOIN course_tas ct ON ct.offering_id = co.id
-         WHERE ci.professor_id = $1 OR ct.user_id = $1 OR LOWER(ct.public_email) = LOWER($2)`,
-        [req.user.id, req.user.email]
+         WHERE ci.professor_id = $1 OR ct.user_id = $1 OR ($3::boolean = TRUE AND LOWER(ct.public_email) = LOWER($2))`,
+        [req.user.id, req.user.email, isVerifiedAccount]
       );
 
   const offIds = offRes.rows.map((o) => Number(o.id));
@@ -1906,15 +2240,19 @@ router.get('/classroom/faculty/overview', requireAuth, async (req, res) => {
       [offIds]
     ),
     db.query(
-      `SELECT COUNT(*)::int AS cnt FROM reeval_requests WHERE offering_id = ANY($1::int[]) AND status = 'PENDING'`,
+      `SELECT rr.id, rr.offering_id, ca.target_sections, ce.section AS student_section
+       FROM reeval_requests rr
+       JOIN classroom_assignments ca ON ca.id = rr.assignment_id
+       LEFT JOIN course_enrollments ce ON ce.offering_id = rr.offering_id AND ce.student_id = rr.student_id
+       WHERE rr.offering_id = ANY($1::int[]) AND rr.status = 'PENDING'`,
       [offIds]
     ),
     db.query(
-      `SELECT COUNT(*)::int AS cnt FROM od_leave_requests WHERE offering_id = ANY($1::int[]) AND status = 'PENDING'`,
+      `SELECT id, offering_id, section FROM od_leave_requests WHERE offering_id = ANY($1::int[]) AND status = 'PENDING'`,
       [offIds]
     ),
     db.query(
-      `SELECT COUNT(*)::int AS cnt FROM classroom_requests WHERE offering_id = ANY($1::int[]) AND status = 'PENDING'`,
+      `SELECT id, offering_id, current_section, requested_section FROM classroom_requests WHERE offering_id = ANY($1::int[]) AND status = 'PENDING'`,
       [offIds]
     ),
     db.query(
@@ -1939,8 +2277,32 @@ router.get('/classroom/faculty/overview', requireAuth, async (req, res) => {
     return perms ? canStaffGradeTarget(perms, row.target_sections, row.student_section || 'Sec A') : false;
   });
 
+  const reevalCount = reevalRes.rows.filter((row) => {
+    const perms = permsMap.get(Number(row.offering_id));
+    return perms ? canStaffGradeTarget(perms, row.target_sections, row.student_section || 'Sec A') : false;
+  }).length;
+
+  const odCount = odRes.rows.filter((row) => {
+    const perms = permsMap.get(Number(row.offering_id));
+    return perms && perms.can_manage_course && canStaffAccessSection(perms, row.section || 'Sec A');
+  }).length;
+
+  const reqsCount = reqsRes.rows.filter((row) => {
+    const perms = permsMap.get(Number(row.offering_id));
+    if (!perms || !perms.can_manage_course) return false;
+    if (perms.can_manage_all_sections) return true;
+    const curOk = !row.current_section || canStaffAccessSection(perms, row.current_section);
+    const tgtOk = !row.requested_section || canStaffAccessSection(perms, row.requested_section);
+    return curOk && tgtOk;
+  }).length;
+
+  const visibleAudits = auditRes.rows.filter((log) => {
+    const perms = permsMap.get(Number(log.offering_id));
+    return Boolean(perms && (perms.can_grade || perms.can_manage_course));
+  });
+
   const workloadMap = new Map();
-  for (const log of auditRes.rows) {
+  for (const log of visibleAudits) {
     const key = `${log.grader_name || 'Staff'} (${log.grader_role || 'Staff'})`;
     workloadMap.set(key, (workloadMap.get(key) || 0) + 1);
   }
@@ -1953,12 +2315,12 @@ router.get('/classroom/faculty/overview', requireAuth, async (req, res) => {
     needs_grading_queue: needsGradingQueue.slice(0, 25),
     pending_counts: {
       needs_grading: needsGradingQueue.length,
-      reeval: Number(reevalRes.rows[0]?.cnt || 0),
-      od_leave: Number(odRes.rows[0]?.cnt || 0),
-      requests: Number(reqsRes.rows[0]?.cnt || 0),
+      reeval: reevalCount,
+      od_leave: odCount,
+      requests: reqsCount,
     },
     ta_workload: taWorkload,
-    audit_logs: auditRes.rows.slice(0, 20),
+    audit_logs: visibleAudits.slice(0, 20),
   });
 });
 

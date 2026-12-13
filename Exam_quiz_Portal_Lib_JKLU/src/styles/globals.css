@@ -1,10 +1,12 @@
-@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap');
 
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 :root {
+  --font-display: 'Newsreader', Georgia, serif;
+  --font-sans: 'Figtree', -apple-system, BlinkMacSystemFont, sans-serif;
   --editorial-bg: #F8F7F4;
   --editorial-surface: #FFFFFF;
   --editorial-ink: #0A0A0C;
@@ -49,14 +51,16 @@
   html,
   body {
     @apply scroll-smooth antialiased overflow-x-hidden;
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: var(--font-sans);
     background-color: var(--editorial-bg);
     color: var(--editorial-ink);
     -webkit-tap-highlight-color: transparent;
   }
 
-  .font-serif-editorial {
-    font-family: 'Instrument Serif', Georgia, serif;
+  .font-serif-editorial,
+  .font-display {
+    font-family: var(--font-display);
+    font-optical-sizing: auto;
   }
 
   .font-mono-tabular {

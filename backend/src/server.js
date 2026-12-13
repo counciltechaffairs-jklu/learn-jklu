@@ -48,7 +48,9 @@ process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
 async function bootstrap() {
   const startMs = Date.now();
-  await initDatabaseAndSeed();
+  if (process.env.SKIP_BOOT_DDL !== '1') {
+    await initDatabaseAndSeed();
+  }
   const db = await getDb();
   const neo4jHealth = await checkNeo4jHealth().catch(() => ({ configured: false, connected: false }));
 

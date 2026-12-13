@@ -28,7 +28,9 @@ export async function getDb() {
       const isSupabase = /supabase\.(co|com)/i.test(databaseUrl);
       const needsSsl =
         isSupabase || /sslmode=require/i.test(databaseUrl) || process.env.PG_SSL === 'true';
-      const rejectUnauthorized = process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true';
+      const rejectUnauthorized = IS_PRODUCTION
+        ? process.env.PG_SSL_REJECT_UNAUTHORIZED !== 'false'
+        : process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true';
       let poolConnectionString = databaseUrl;
       if (needsSsl && !rejectUnauthorized) {
         try {
@@ -40,9 +42,11 @@ export async function getDb() {
       }
       const pool = new Pool({
         connectionString: poolConnectionString,
-        max: Number(process.env.PG_POOL_MAX || (isSupabase ? 10 : 20)),
-        idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 10000,
+        max: Number(process.env.PG_POOL_MAX || (isSupabase ? 6 : 20)),
+        idleTimeoutMillis: 15000,
+        connectionTimeoutMillis: 15000,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: 10000,
         ...(needsSsl ? { ssl: { rejectUnauthorized } } : {}),
       });
       pool.on('error', (err) => {
@@ -57,8 +61,21 @@ export async function getDb() {
         isExternalPg: true,
         prisma: null,
         async query(sql, params = []) {
-          const res = await pool.query(sql, params);
-          return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
+          try {
+            const res = await pool.query(sql, params);
+            return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
+          } catch (err) {
+            const isReadOnly = /^\s*(SELECT|WITH)\b/i.test(String(sql || ''));
+            const isTransient =
+              /Connection terminated|ECONNRESET|ETIMEDOUT|Connection ended unexpectedly/i.test(
+                String(err?.message || '')
+              );
+            if (isReadOnly && isTransient) {
+              const retryRes = await pool.query(sql, params);
+              return { rows: retryRes.rows, rowCount: retryRes.rowCount ?? retryRes.rows.length };
+            }
+            throw err;
+          }
         },
         async exec(sql) {
           await pool.query(sql);
@@ -183,7 +200,9 @@ export async function initDatabaseAndSeed() {
   // Idempotent migrations to align existing local PGlite/PG data with current security & integrity schema
   await db.exec(`
     ALTER TABLE users
-      ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+      ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1,
+      ADD COLUMN IF NOT EXISTS email_otp_hash TEXT,
+      ADD COLUMN IF NOT EXISTS email_otp_expires_at TIMESTAMPTZ;
     ALTER TABLE assignment_submissions
       ALTER COLUMN submission_url DROP NOT NULL;
     ALTER TABLE assignment_submissions
@@ -518,6 +537,19 @@ export async function initDatabaseAndSeed() {
     CREATE INDEX IF NOT EXISTS idx_attendance_sessions_offering_sec ON attendance_sessions(offering_id, section, session_date DESC);
     CREATE INDEX IF NOT EXISTS idx_classroom_requests_offering_status ON classroom_requests(offering_id, status);
     CREATE INDEX IF NOT EXISTS idx_grading_audit_offering ON grading_audit_logs(offering_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_polls_offering ON classroom_polls(offering_id);
+    CREATE INDEX IF NOT EXISTS idx_office_hours_offering_ends ON office_hour_slots(offering_id, ends_at);
+    CREATE INDEX IF NOT EXISTS idx_course_modules_offering_sort ON course_modules(offering_id, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_module_items_offering ON course_module_items(offering_id);
+    CREATE INDEX IF NOT EXISTS idx_module_items_module ON course_module_items(module_id);
+    CREATE INDEX IF NOT EXISTS idx_od_requests_offering_status ON od_leave_requests(offering_id, status);
+    CREATE INDEX IF NOT EXISTS idx_od_requests_offering_student ON od_leave_requests(offering_id, student_id);
+    CREATE INDEX IF NOT EXISTS idx_quizzes_offering ON classroom_quizzes(offering_id);
+    CREATE INDEX IF NOT EXISTS idx_submission_versions_sub ON submission_versions(submission_id);
+    CREATE INDEX IF NOT EXISTS idx_submission_messages_sub ON submission_messages(submission_id);
+    CREATE INDEX IF NOT EXISTS idx_group_members_student ON assignment_group_members(student_id);
+    CREATE INDEX IF NOT EXISTS idx_attendance_records_student ON attendance_records(student_id);
+    CREATE INDEX IF NOT EXISTS idx_enrollments_offering_email_lower ON course_enrollments(offering_id, LOWER(student_email));
   `);
 
   // 2. Ensure core Admin account exists in SQL DB without overwriting existing credentials

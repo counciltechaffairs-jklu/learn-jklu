@@ -76,6 +76,13 @@ export function buildPaperFilterWhere(query, forceApproved) {
       conditions.push(`p.course_id = $${params.length}`);
     }
   }
+  if (query.course_code) {
+    const code = String(query.course_code).trim().slice(0, 40).toUpperCase();
+    if (code) {
+      params.push(code);
+      conditions.push(`UPPER(TRIM(c.code)) = $${params.length}`);
+    }
+  }
   if (query.paper_type) {
     params.push(String(query.paper_type).slice(0, 40).toUpperCase());
     conditions.push(`UPPER(p.paper_type) = $${params.length}`);

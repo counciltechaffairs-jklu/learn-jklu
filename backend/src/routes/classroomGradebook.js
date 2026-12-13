@@ -107,6 +107,9 @@ router.get('/classroom/offerings/:id/my-grades', requireAuth, async (req, res) =
     return;
   }
 
+  const isStudentPreview =
+    isStaff && String(req.query.preview || '').toLowerCase() === 'student';
+  const effectiveIsStaff = isStaff && !isStudentPreview;
   const previewSection = req.query.section ? String(req.query.section).trim() : null;
   const studentSection = isStaff ? previewSection || 'Sec A' : enrollment?.section || 'Sec A';
 
@@ -188,7 +191,7 @@ router.get('/classroom/offerings/:id/my-grades', requireAuth, async (req, res) =
         mySub &&
           mySub.marks_obtained !== null &&
           mySub.marks_obtained !== undefined &&
-          (published || isStaff)
+          (published || effectiveIsStaff)
       );
       const myMarks = showMyMarks ? Number(mySub.marks_obtained) : null;
       const maxMarks = Number(a.max_marks || 100);
@@ -218,13 +221,13 @@ router.get('/classroom/offerings/:id/my-grades', requireAuth, async (req, res) =
         late_penalty_applied: Number(mySub?.late_penalty_applied || 0),
         marks_obtained: myMarks,
         marks_pending_release: Boolean(
-          mySub && mySub.marks_obtained !== null && mySub.marks_obtained !== undefined && !published && !isStaff
+          mySub && mySub.marks_obtained !== null && mySub.marks_obtained !== undefined && !published && !effectiveIsStaff
         ),
-        feedback: published || isStaff ? mySub?.feedback || null : null,
+        feedback: published || effectiveIsStaff ? mySub?.feedback || null : null,
         rubric_json: Array.isArray(a.rubric_json) ? a.rubric_json : [],
-        rubric_scores: published || isStaff ? mySub?.rubric_scores || {} : {},
-        graded_at: published || isStaff ? mySub?.graded_at || null : null,
-        graded_by_name: published || isStaff ? mySub?.graded_by_name || null : null,
+        rubric_scores: published || effectiveIsStaff ? mySub?.rubric_scores || {} : {},
+        graded_at: published || effectiveIsStaff ? mySub?.graded_at || null : null,
+        graded_by_name: published || effectiveIsStaff ? mySub?.graded_by_name || null : null,
         reeval_request: mySub?.id ? reevalBySubId.get(Number(mySub.id)) || null : null,
       };
     });
@@ -344,7 +347,7 @@ router.patch('/classroom/assignments/:id/reeval-toggle', requireAuth, async (req
   }
   const asgn = existing.rows[0];
   const perms = await getCourseStaffPermissions(db, Number(asgn.offering_id), req.user);
-  if (!canStaffMutateItem(perms, asgn.target_sections, asgn.created_by, req.user.id)) {
+  if (!canStaffMutateItem(perms, asgn.target_sections, asgn.created_by, req.user.id, 'grade')) {
     res.status(403).json({ detail: 'Read-only: you do not have edit permissions for this assignment.' });
     return;
   }
@@ -448,6 +451,15 @@ router.get('/classroom/offerings/:id/grade-weights', requireAuth, async (req, re
     res.status(400).json({ detail: 'Invalid offering ID' });
     return;
   }
+  const [perms, enrollment] = await Promise.all([
+    getCourseStaffPermissions(db, offeringId, req.user),
+    getStudentEnrollment(db, offeringId, req.user),
+  ]);
+  const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
+  if (!isStaff && !enrollment) {
+    res.status(403).json({ detail: 'Access denied: not enrolled in this classroom.' });
+    return;
+  }
   const off = await db.query('SELECT grade_weights FROM course_offerings WHERE id = $1 LIMIT 1', [
     offeringId,
   ]);
@@ -514,7 +526,7 @@ router.put('/classroom/assignments/:id/rubric', requireAuth, async (req, res) =>
   }
   const asgn = asgnRes.rows[0];
   const perms = await getCourseStaffPermissions(db, Number(asgn.offering_id), req.user);
-  if (!canStaffMutateItem(perms, asgn.target_sections, asgn.created_by, req.user.id)) {
+  if (!canStaffMutateItem(perms, asgn.target_sections, asgn.created_by, req.user.id, 'grade')) {
     res.status(403).json({ detail: 'Read-only: cannot edit rubric for this assignment.' });
     return;
   }
@@ -705,14 +717,27 @@ router.post('/classroom/submissions/:id/reeval', requireAuth, async (req, res) =
     ]
   );
 
-  // Notify course professors
+  const stuEnr = await getStudentEnrollment(db, Number(sub.offering_id), req.user);
+  const appOrigin = resolveFrontendAppUrl();
+
+  // Notify course professors (and course-level / section instructors)
   await notifyCourseInstructors({
     db,
     offeringId: Number(sub.offering_id),
+    section: stuEnr?.section || undefined,
+    includeTAs: true,
     type: 'REEVAL_REQUEST',
     title: `${sub.course_code}: Re-evaluation Request from ${req.user.name}`,
     body: `Assignment: ${sub.assignment_title} (Current marks: ${sub.marks_obtained}). Reason: ${reason}`,
-    linkPath: `/classroom?offeringId=${sub.offering_id}`,
+    linkPath: `/classroom/${sub.offering_id}?tab=tcs_gradebook`,
+    emailSubject: `[${sub.course_code}] Re-evaluation Request: ${sub.assignment_title}`,
+    emailHtml: renderNotificationEmailHtml({
+      courseLabel: `${sub.course_code} · ${sub.course_name || 'Classroom'}`,
+      heading: `Re-evaluation Request: ${sub.assignment_title}`,
+      body: `Student: ${req.user.name} (${req.user.roll_no || req.user.email})\nCurrent Marks: ${sub.marks_obtained}\nReason: ${reason}`,
+      ctaLabel: 'Review Re-evaluation',
+      ctaUrl: `${appOrigin}/classroom/${sub.offering_id}?tab=tcs_gradebook`,
+    }),
   });
 
   res.status(201).json({
@@ -749,10 +774,12 @@ router.get('/classroom/offerings/:id/reeval-requests', requireAuth, async (req, 
     [offeringId]
   );
 
-  const items = rowsRes.rows.map((r) => ({
-    ...r,
-    can_review: canStaffGradeTarget(perms, r.target_sections, r.student_section || 'Sec A'),
-  }));
+  const items = rowsRes.rows
+    .filter((r) => canStaffAccessSection(perms, r.student_section || 'Sec A'))
+    .map((r) => ({
+      ...r,
+      can_review: canStaffGradeTarget(perms, r.target_sections, r.student_section || 'Sec A'),
+    }));
 
   res.json({ requests: items });
 });
@@ -788,6 +815,10 @@ router.patch('/classroom/reeval-requests/:id', requireAuth, async (req, res) => 
     return;
   }
   const rr = lookup.rows[0];
+  if (String(rr.status || '').toUpperCase() !== 'PENDING') {
+    res.status(409).json({ detail: 'This re-evaluation request has already been reviewed.' });
+    return;
+  }
   const offeringId = Number(rr.offering_id);
   const perms = await getCourseStaffPermissions(db, offeringId, req.user);
   if (!canStaffGradeTarget(perms, rr.target_sections, rr.student_section || 'Sec A')) {
@@ -860,24 +891,45 @@ router.patch('/classroom/reeval-requests/:id', requireAuth, async (req, res) => 
   });
 
   const appOrigin = resolveFrontendAppUrl();
-  await notifyUser({
-    db,
-    userId: rr.student_id,
-    email: rr.student_email,
-    offeringId,
-    type: 'REEVAL_REVIEWED',
-    title: `${rr.course_code}: Re-evaluation ${status} (${rr.assignment_title})`,
-    body: `Your re-evaluation request was ${status.toLowerCase()} by ${req.user.name}.${nextMarks !== null ? ` Marks: ${nextMarks}/${rr.max_marks}.` : ''}${reviewerNote ? ` Note: ${reviewerNote}` : ''}`,
-    linkPath: `/classroom?offeringId=${offeringId}`,
-    emailSubject: `[${rr.course_code}] Re-evaluation ${status}: ${rr.assignment_title}`,
-    emailHtml: renderNotificationEmailHtml({
-      courseLabel: `${rr.course_code} · ${rr.course_name}`,
-      heading: `Re-evaluation ${status}`,
-      body: `Hi ${rr.student_name || 'Student'},\n\nYour re-evaluation request for "${rr.assignment_title}" has been ${status.toLowerCase()}.${nextMarks !== null ? `\nUpdated Marks: ${nextMarks}/${rr.max_marks}` : ''}${reviewerNote ? `\nFaculty Note: ${reviewerNote}` : ''}`,
-      ctaLabel: 'Open Classroom',
-      ctaUrl: `${appOrigin}/classroom?offeringId=${offeringId}`,
-    }),
-  });
+  let groupRecipients = [];
+  if (rr.group_id) {
+    const grpMemRes = await db.query(
+      `SELECT agm.student_id, u.email, u.name
+       FROM assignment_group_members agm
+       JOIN users u ON u.id = agm.student_id
+       WHERE agm.group_id = $1`,
+      [rr.group_id]
+    );
+    groupRecipients = grpMemRes.rows.map((m) => ({
+      userId: Number(m.student_id),
+      email: m.email,
+      name: m.name,
+    }));
+  }
+  if (groupRecipients.length === 0) {
+    groupRecipients = [{ userId: rr.student_id, email: rr.student_email, name: rr.student_name }];
+  }
+
+  for (const rec of groupRecipients) {
+    await notifyUser({
+      db,
+      userId: rec.userId,
+      email: rec.email,
+      offeringId,
+      type: 'REEVAL_REVIEWED',
+      title: `${rr.course_code}: Re-evaluation ${status} (${rr.assignment_title})`,
+      body: `Your re-evaluation request was ${status.toLowerCase()} by ${req.user.name}.${nextMarks !== null ? ` Marks: ${nextMarks}/${rr.max_marks}.` : ''}${reviewerNote ? ` Note: ${reviewerNote}` : ''}`,
+      linkPath: `/classroom/${offeringId}?tab=tcs_gradebook`,
+      emailSubject: `[${rr.course_code}] Re-evaluation ${status}: ${rr.assignment_title}`,
+      emailHtml: renderNotificationEmailHtml({
+        courseLabel: `${rr.course_code} · ${rr.course_name}`,
+        heading: `Re-evaluation ${status}`,
+        body: `Hi ${rec.name || 'Student'},\n\nYour re-evaluation request for "${rr.assignment_title}" has been ${status.toLowerCase()}.${nextMarks !== null ? `\nUpdated Marks: ${nextMarks}/${rr.max_marks}` : ''}${reviewerNote ? `\nFaculty Note: ${reviewerNote}` : ''}`,
+        ctaLabel: 'Open Gradebook',
+        ctaUrl: `${appOrigin}/classroom/${offeringId}?tab=tcs_gradebook`,
+      }),
+    });
+  }
 
   res.json({ message: `Re-evaluation request ${status.toLowerCase()}.`, request: upd.rows[0] });
 });

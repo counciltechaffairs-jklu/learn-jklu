@@ -5,6 +5,7 @@ import {
   BookOpen,
   CheckCircle2,
   Download,
+  Edit3,
   ExternalLink,
   FileText,
   FolderPlus,
@@ -14,6 +15,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { classroomApi } from '@/utils/classroomApi';
+import { safeExternalUrl } from '@/utils/safeUrl';
 
 interface ModulesResourcesTabProps {
   offeringId: number;
@@ -34,10 +36,14 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
   previewSection,
   onToast,
 }) => {
+  const isStudentView = !isStaff || Boolean(previewSection);
   const [modules, setModules] = useState<any[]>([]);
   const [pastPapers, setPastPapers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [sectionFilter, setSectionFilter] = useState<string>('ALL');
   const [modForm, setModForm] = useState({ title: '', description: '', target_section: 'ALL', unlock_at: '' });
+  const [editingModId, setEditingModId] = useState<number | null>(null);
+  const [editModForm, setEditModForm] = useState({ title: '', description: '', target_section: 'ALL' });
   const [itemTargetModId, setItemTargetModId] = useState<number | null>(null);
   const [itemForm, setItemForm] = useState({ title: '', resource_url: '', mode: 'FILE' as 'FILE' | 'LINK' });
   const [itemFile, setItemFile] = useState<File | null>(null);
@@ -85,6 +91,10 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
     if (!itemTargetModId) return;
     try {
       if (itemForm.mode === 'FILE' && itemFile) {
+        if (itemFile.size > 25 * 1024 * 1024) {
+          onToast('Module file exceeds the 25 MB maximum limit.', 'error');
+          return;
+        }
         const fd = new FormData();
         fd.append('file', itemFile);
         fd.append('title', itemForm.title.trim() || itemFile.name);
@@ -140,6 +150,16 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
   const completedCount = allItems.filter((i: any) => i.completed).length;
   const pct = allItems.length > 0 ? Math.round((completedCount / allItems.length) * 100) : 0;
 
+  const visibleModules =
+    isStudentView || sectionFilter === 'ALL'
+      ? modules
+      : modules.filter((m) => {
+          const tgts: string[] = Array.isArray(m.target_sections) && m.target_sections.length > 0 ? m.target_sections : ['ALL'];
+          return tgts.some(
+            (t) => t.toUpperCase() === 'ALL' || t.toLowerCase() === sectionFilter.toLowerCase()
+          );
+        });
+
   return (
     <div className="space-y-6 text-xs">
       {/* Header + Progress Bar */}
@@ -153,7 +173,7 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
             Organized unit-by-unit slides, notebooks, lab manuals, and verified {courseCode} past papers.
           </p>
         </div>
-        {allItems.length > 0 && (
+        {isStudentView && allItems.length > 0 && (
           <div className="min-w-[200px] space-y-1">
             <div className="flex justify-between font-mono-tabular text-[11px]">
               <span className="text-[#5C5B57]">Study Progress</span>
@@ -170,6 +190,41 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
           </div>
         )}
       </div>
+
+      {!isStudentView && allowedSections.filter((s) => s !== 'ALL').length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-mono-tabular text-[10px] uppercase tracking-wider font-semibold text-[#5C5B57] mr-1">
+            Filter Modules:
+          </span>
+          <button
+            type="button"
+            onClick={() => setSectionFilter('ALL')}
+            className={`px-2.5 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border ${
+              sectionFilter === 'ALL'
+                ? 'bg-[#896ABD] text-white border-[#896ABD]'
+                : 'bg-white text-[#353430] border-[#DDD8CE]'
+            }`}
+          >
+            All Sections
+          </button>
+          {allowedSections
+            .filter((s) => s !== 'ALL')
+            .map((sec) => (
+              <button
+                key={`mod-flt-${sec}`}
+                type="button"
+                onClick={() => setSectionFilter(sec)}
+                className={`px-2.5 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border ${
+                  sectionFilter.toLowerCase() === sec.toLowerCase()
+                    ? 'bg-[#896ABD] text-white border-[#896ABD]'
+                    : 'bg-white text-[#353430] border-[#DDD8CE]'
+                }`}
+              >
+                {sec}
+              </button>
+            ))}
+        </div>
+      )}
 
       {/* Staff Create Module Form */}
       {canCreate && !previewSection && (
@@ -212,15 +267,76 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
       {/* Module List */}
       {loading ? (
         <p className="text-center py-6 text-[#5C5B57]">Loading course materials...</p>
-      ) : modules.length === 0 ? (
+      ) : visibleModules.length === 0 ? (
         <div className="rounded-2xl border border-[#DDD8CE] bg-white p-8 text-center text-[#5C5B57]">
           No unit modules uploaded yet for {courseCode}.
         </div>
       ) : (
         <div className="space-y-4">
-          {modules.map((m) => (
+          {visibleModules.map((m) => (
             <div key={m.id} className="rounded-2xl border border-[#DDD8CE] bg-white overflow-hidden">
               <div className="px-5 py-3.5 bg-[#FAF9F6] border-b border-[#E5E2DC] flex flex-wrap items-center justify-between gap-2">
+                {editingModId === m.id ? (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      try {
+                        await classroomApi.updateModule(m.id, {
+                          title: editModForm.title.trim(),
+                          description: editModForm.description.trim(),
+                          target_sections:
+                            editModForm.target_section === 'ALL'
+                              ? ['ALL']
+                              : [editModForm.target_section],
+                        });
+                        setEditingModId(null);
+                        onToast('Module updated', 'success');
+                        await loadData();
+                      } catch (err: any) {
+                        onToast(err?.response?.data?.detail || 'Could not update module', 'error');
+                      }
+                    }}
+                    className="w-full flex flex-wrap items-center gap-2"
+                  >
+                    <input
+                      type="text"
+                      required
+                      value={editModForm.title}
+                      onChange={(e) => setEditModForm({ ...editModForm, title: e.target.value })}
+                      className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg border border-[#DDD8CE] bg-white"
+                    />
+                    <select
+                      value={editModForm.target_section}
+                      onChange={(e) =>
+                        setEditModForm({ ...editModForm, target_section: e.target.value })
+                      }
+                      className="px-2 py-1.5 rounded-lg border border-[#DDD8CE] bg-white font-mono-tabular"
+                    >
+                      <option value="ALL">All Sections</option>
+                      {allowedSections
+                        .filter((s) => s !== 'ALL')
+                        .map((s) => (
+                          <option key={`em-${s}`} value={s}>
+                            {s}
+                          </option>
+                        ))}
+                    </select>
+                    <button
+                      type="submit"
+                      className="px-3 py-1.5 rounded-lg bg-[#0A0A0C] text-white font-semibold"
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingModId(null)}
+                      className="px-2.5 py-1.5 rounded-lg border border-[#DDD8CE] bg-white"
+                    >
+                      Cancel
+                    </button>
+                  </form>
+                ) : (
+                  <>
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <h4 className="text-sm font-semibold text-[#0A0A0C]">{m.title}</h4>
@@ -240,6 +356,21 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
+                      onClick={() => {
+                        setEditingModId(m.id);
+                        setEditModForm({
+                          title: m.title || '',
+                          description: m.description || '',
+                          target_section: (m.target_sections || ['ALL'])[0] || 'ALL',
+                        });
+                      }}
+                      title="Edit Module"
+                      className="p-1.5 rounded-lg border border-[#DDD8CE] text-[#5C5B57] bg-white hover:border-[#896ABD]"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setItemTargetModId(m.id)}
                       className="px-3 py-1.5 rounded-lg bg-[#E04F33] text-white font-semibold inline-flex items-center gap-1"
                     >
@@ -248,14 +379,20 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        await classroomApi.deleteModule(m.id);
-                        await loadData();
+                        try {
+                          await classroomApi.deleteModule(m.id);
+                          await loadData();
+                        } catch (err: any) {
+                          onToast(err?.response?.data?.detail || 'Could not delete module', 'error');
+                        }
                       }}
                       className="p-1.5 rounded-lg border border-rose-500/25 text-rose-600 bg-white"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                )}
+                  </>
                 )}
               </div>
 
@@ -266,18 +403,20 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
                   (m.items || []).map((it: any) => (
                     <div key={it.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-3">
                       <div className="flex items-center gap-3 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => toggleProgress(it.id, { completed: !it.completed })}
-                          title={it.completed ? 'Completed' : 'Mark as completed'}
-                          className={`p-1 rounded-full border transition-colors ${
-                            it.completed
-                              ? 'bg-emerald-500 border-emerald-500 text-white'
-                              : 'border-[#DDD8CE] text-[#8E8D88] hover:border-[#10B981]'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                        </button>
+                        {isStudentView && (
+                          <button
+                            type="button"
+                            onClick={() => toggleProgress(it.id, { completed: !it.completed })}
+                            title={it.completed ? 'Completed' : 'Mark as completed'}
+                            className={`p-1 rounded-full border transition-colors ${
+                              it.completed
+                                ? 'bg-emerald-500 border-emerald-500 text-white'
+                                : 'border-[#DDD8CE] text-[#8E8D88] hover:border-[#10B981]'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <div className="min-w-0">
                           <div className="font-semibold text-[#0A0A0C] truncate">{it.title}</div>
                           <div className="text-[10px] font-mono-tabular text-[#5C5B57]">
@@ -288,18 +427,20 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => toggleProgress(it.id, { bookmarked: !it.bookmarked })}
-                          className={`p-1.5 rounded-lg border ${
-                            it.bookmarked
-                              ? 'border-[#896ABD] bg-[#896ABD]/10 text-[#5B3B96]'
-                              : 'border-[#DDD8CE] text-[#5C5B57]'
-                          }`}
-                          title="Bookmark"
-                        >
-                          <Bookmark className="w-3.5 h-3.5" />
-                        </button>
+                        {isStudentView && (
+                          <button
+                            type="button"
+                            onClick={() => toggleProgress(it.id, { bookmarked: !it.bookmarked })}
+                            className={`p-1.5 rounded-lg border ${
+                              it.bookmarked
+                                ? 'border-[#896ABD] bg-[#896ABD]/10 text-[#5B3B96]'
+                                : 'border-[#DDD8CE] text-[#5C5B57]'
+                            }`}
+                            title="Bookmark"
+                          >
+                            <Bookmark className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         {it.has_file ? (
                           <button
                             type="button"
@@ -308,22 +449,28 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
                           >
                             <Download className="w-3 h-3" /> Open / Download
                           </button>
-                        ) : (
+                        ) : safeExternalUrl(it.resource_url) ? (
                           <a
-                            href={it.resource_url}
+                            href={safeExternalUrl(it.resource_url)}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="px-3 py-1.5 rounded-lg border border-[#DDD8CE] bg-[#FAF9F6] hover:border-[#896ABD] font-semibold inline-flex items-center gap-1 text-[#5B3B96]"
                           >
                             <ExternalLink className="w-3 h-3" /> Open Link
                           </a>
+                        ) : (
+                          <span className="text-rose-600 text-[11px]">Blocked unsafe URL</span>
                         )}
                         {m.can_edit && !previewSection && (
                           <button
                             type="button"
                             onClick={async () => {
-                              await classroomApi.deleteModuleItem(it.id);
-                              await loadData();
+                              try {
+                                await classroomApi.deleteModuleItem(it.id);
+                                await loadData();
+                              } catch (err: any) {
+                                onToast(err?.response?.data?.detail || 'Could not remove item', 'error');
+                              }
                             }}
                             className="p-1.5 rounded-lg border border-rose-500/25 text-rose-600"
                           >
@@ -388,7 +535,7 @@ export const ModulesResourcesTab: React.FC<ModulesResourcesTabProps> = ({
                 onClick={() => setItemForm({ ...itemForm, mode: 'FILE' })}
                 className={`py-1.5 rounded-lg font-semibold ${itemForm.mode === 'FILE' ? 'bg-[#0A0A0C] text-white' : ''}`}
               >
-                Upload File (≤25MB)
+                Upload File (≤4 MB cloud / 25 MB local)
               </button>
               <button
                 type="button"

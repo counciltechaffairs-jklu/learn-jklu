@@ -1,9 +1,19 @@
 import path from 'node:path';
 import JSZip from 'jszip';
-import { getDb } from '../config/db.js';
+import { getDb, withTransaction } from '../config/db.js';
+import { getOrSetCache } from '../config/cache.js';
 import { parsePositiveInt, PUBLIC_BASE_URL } from '../config/env.js';
 import { requireAuth } from '../middleware/auth.js';
-import { createMemoryUpload } from '../middleware/uploads.js';
+import {
+  uploadLimiter,
+  batchDownloadLimiter,
+  catalogBulkLimiter,
+  getBatchZipCount,
+  incrementBatchZipCount,
+  decrementBatchZipCount,
+  MAX_ACTIVE_BATCH_ZIPS,
+} from '../middleware/rateLimiters.js';
+import { createMemoryUpload, detectSafeBufferMime } from '../middleware/uploads.js';
 import {
   getCourseStaffPermissions,
   getStudentEnrollment,
@@ -12,6 +22,7 @@ import {
 import {
   parseSectionsList,
   resolvePostTargetsForStaff,
+  canStaffAccessSection,
   canStaffMutateItem,
   canStaffGradeTarget,
   canStudentViewTargets,
@@ -20,11 +31,12 @@ import { createAsyncRouter } from '../utils/routerHelper.js';
 import { csvCell, safeContentDispositionFilename } from '../utils/security.js';
 import {
   signCalendarToken,
-  verifyCalendarToken,
+  verifyCalendarTokenDetailed,
   buildIcsFeed,
 } from '../utils/calendarHelper.js';
 import {
   notifyUser,
+  notifyCourseAudience,
   notifyCourseInstructors,
   resolveFrontendAppUrl,
 } from '../utils/emailService.js';
@@ -33,6 +45,7 @@ import {
   formatLateDuration,
   computeLateSubmissionPenalty,
   resolveSubmissionGroupMembers,
+  getOfferingCourseMeta,
 } from '../utils/classroomHelpers.js';
 import { computeAssignmentSimilarity } from '../utils/similarityCheck.js';
 
@@ -43,7 +56,7 @@ const ALLOWED_SUBMISSION_EXT = new Set([
 ]);
 
 const submissionBinaryUpload = createMemoryUpload({
-  maxFileSizeMb: 25,
+  maxFileSizeMb: process.env.VERCEL ? 4 : 25,
   allowedExtensions: ALLOWED_SUBMISSION_EXT,
   invalidTypeMessage: 'Unsupported file type. Upload PDF, ZIP, DOCX, PNG/JPG, TXT, or code notebooks.',
 });
@@ -102,19 +115,26 @@ router.patch('/classroom/notifications/:id/read', requireAuth, async (req, res) 
 async function authorizeSubmissionThread(db, submissionId, user) {
   const lookup = await db.query(
     `SELECT s.id, s.student_id, s.student_email, s.student_name, s.group_id,
-            s.assignment_id, ca.offering_id, ca.title AS assignment_title,
-            COALESCE(co.course_code, c.code) AS course_code
+            s.assignment_id, ca.offering_id, ca.title AS assignment_title, ca.target_sections,
+            COALESCE(co.course_code, c.code) AS course_code,
+            COALESCE(ce.section, 'Sec A') AS student_section
      FROM assignment_submissions s
      JOIN classroom_assignments ca ON ca.id = s.assignment_id
      JOIN course_offerings co ON co.id = ca.offering_id
      LEFT JOIN courses c ON c.id = co.course_id
+     LEFT JOIN course_enrollments ce ON ce.offering_id = ca.offering_id AND (ce.student_id = s.student_id OR LOWER(ce.student_email) = LOWER(s.student_email))
      WHERE s.id = $1 LIMIT 1`,
     [submissionId]
   );
   if (lookup.rowCount === 0) return { error: 404, detail: 'Submission not found' };
   const sub = lookup.rows[0];
   const perms = await getCourseStaffPermissions(db, Number(sub.offering_id), user);
-  const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
+  const isStaff = Boolean(
+    perms.is_admin ||
+      ((perms.can_grade || perms.can_manage_course) &&
+        canStaffAccessSection(perms, sub.student_section || 'Sec A') &&
+        canStaffGradeTarget(perms, sub.target_sections, sub.student_section || 'Sec A'))
+  );
   let isOwner = Number(sub.student_id) === Number(user.id);
   if (!isOwner && sub.group_id) {
     const gm = await db.query(
@@ -173,26 +193,45 @@ router.post('/classroom/submissions/:id/messages', requireAuth, async (req, res)
     [submissionId, Number(sub.offering_id), req.user.id, req.user.name, senderRole, text.slice(0, 2000)]
   );
 
-  // Notify opposite party
+  // Notify opposite party (including group teammates if group submission)
   if (isStaff) {
-    await notifyUser({
-      db,
-      userId: sub.student_id,
-      email: sub.student_email,
-      offeringId: Number(sub.offering_id),
-      type: 'SUBMISSION_COMMENT',
-      title: `${sub.course_code}: Private comment on ${sub.assignment_title}`,
-      body: `${req.user.name}: ${text}`,
-      linkPath: `/classroom?offeringId=${sub.offering_id}`,
-    });
+    const recipients = [{ student_id: sub.student_id, student_email: sub.student_email }];
+    if (sub.group_id) {
+      const gmRes = await db.query(
+        'SELECT student_id, student_email FROM assignment_group_members WHERE group_id = $1',
+        [sub.group_id]
+      );
+      for (const gm of gmRes.rows) {
+        if (!recipients.some((r) => Number(r.student_id) === Number(gm.student_id))) {
+          recipients.push(gm);
+        }
+      }
+    }
+    await Promise.all(
+      recipients.map((rec) =>
+        notifyUser({
+          db,
+          userId: rec.student_id,
+          email: rec.student_email,
+          offeringId: Number(sub.offering_id),
+          type: 'SUBMISSION_COMMENT',
+          title: `${sub.course_code}: Private comment on ${sub.assignment_title}`,
+          body: `${req.user.name}: ${text}`,
+          linkPath: `/classroom/${sub.offering_id}?tab=classwork`,
+          emailSubject: `[${sub.course_code}] Faculty comment on ${sub.assignment_title}`,
+        })
+      )
+    );
   } else {
     await notifyCourseInstructors({
       db,
       offeringId: Number(sub.offering_id),
+      section: sub.student_section || 'Sec A',
       type: 'SUBMISSION_COMMENT',
       title: `${sub.course_code}: ${req.user.name} commented on ${sub.assignment_title}`,
       body: text,
-      linkPath: `/classroom?offeringId=${sub.offering_id}`,
+      linkPath: `/classroom/${sub.offering_id}?tab=classwork`,
+      emailSubject: `[${sub.course_code}] Student comment on ${sub.assignment_title}`,
     });
   }
 
@@ -202,11 +241,76 @@ router.post('/classroom/submissions/:id/messages', requireAuth, async (req, res)
 /* ============================================================================
  * 3. ANNOUNCEMENT READ RECEIPTS ("SEEN BY")
  * ========================================================================== */
+router.post('/classroom/offerings/:id/announcements/seen-bulk', requireAuth, async (req, res) => {
+  const db = await getDb();
+  const offeringId = parsePositiveInt(req.params.id);
+  if (!offeringId) {
+    res.status(400).json({ detail: 'Invalid offering ID' });
+    return;
+  }
+  const rawIds = Array.isArray(req.body?.announcement_ids) ? req.body.announcement_ids : [];
+  const annIds = Array.from(
+    new Set(rawIds.map((id) => parsePositiveInt(id)).filter(Boolean))
+  ).slice(0, 100);
+  if (annIds.length === 0) {
+    res.json({ ok: true, counts: {} });
+    return;
+  }
+
+  const [perms, enrolled] = await Promise.all([
+    getCourseStaffPermissions(db, offeringId, req.user),
+    getStudentEnrollment(db, offeringId, req.user),
+  ]);
+  const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
+  if (!isStaff && !enrolled) {
+    res.status(403).json({ detail: 'Access denied.' });
+    return;
+  }
+
+  await db.query(
+    `INSERT INTO announcement_reads (announcement_id, user_id, read_at)
+     SELECT ca.id, $2, NOW()
+     FROM classroom_announcements ca
+     WHERE ca.offering_id = $1 AND ca.id = ANY($3::int[])
+     ON CONFLICT (announcement_id, user_id) DO NOTHING`,
+    [offeringId, req.user.id, annIds]
+  );
+
+  const counts = {};
+  if (perms.can_announce || perms.can_manage_course) {
+    const cntRes = await db.query(
+      `SELECT announcement_id, COUNT(*)::int AS cnt
+       FROM announcement_reads
+       WHERE announcement_id = ANY($1::int[])
+       GROUP BY announcement_id`,
+      [annIds]
+    );
+    for (const r of cntRes.rows) {
+      counts[Number(r.announcement_id)] = Number(r.cnt || 0);
+    }
+  }
+  res.json({ ok: true, counts });
+});
+
 router.post('/classroom/announcements/:id/seen', requireAuth, async (req, res) => {
   const db = await getDb();
   const annId = parsePositiveInt(req.params.id);
   if (!annId) {
     res.status(400).json({ detail: 'Invalid announcement ID' });
+    return;
+  }
+  const annRes = await db.query('SELECT offering_id FROM classroom_announcements WHERE id = $1 LIMIT 1', [annId]);
+  if (annRes.rowCount === 0) {
+    res.status(404).json({ detail: 'Announcement not found' });
+    return;
+  }
+  const oid = Number(annRes.rows[0].offering_id);
+  const [perms, enrolled] = await Promise.all([
+    getCourseStaffPermissions(db, oid, req.user),
+    getStudentEnrollment(db, oid, req.user),
+  ]);
+  if (!perms.is_admin && !perms.is_instructor && !perms.is_ta && !enrolled) {
+    res.status(403).json({ detail: 'Access denied.' });
     return;
   }
   await db.query(
@@ -261,11 +365,13 @@ router.get('/classroom/offerings/:id/polls', requireAuth, async (req, res) => {
     getStudentEnrollment(db, offeringId, req.user),
     db.query('SELECT * FROM classroom_polls WHERE offering_id = $1 ORDER BY created_at DESC', [offeringId]),
   ]);
-  const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
-  if (!isStaff && !enrollment) {
+  const isStaffRaw = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
+  if (!isStaffRaw && !enrollment) {
     res.status(403).json({ detail: 'Not enrolled in this classroom.' });
     return;
   }
+  const simulateStudent = Boolean(isStaffRaw && req.query.preview === 'student');
+  const isStaff = isStaffRaw && !simulateStudent;
 
   const pollIds = pollsRes.rows.map((p) => Number(p.id));
   const votesRes =
@@ -275,7 +381,7 @@ router.get('/classroom/offerings/:id/polls', requireAuth, async (req, res) => {
         ])
       : { rows: [] };
 
-  const mySec = enrollment?.section || 'Sec A';
+  const mySec = simulateStudent ? String(req.query.section || 'Sec A') : enrollment?.section || 'Sec A';
   const polls = pollsRes.rows
     .map((p) => {
       const targetSections = parseSectionsList(p.target_sections, ['ALL']);
@@ -291,7 +397,7 @@ router.get('/classroom/offerings/:id/polls', requireAuth, async (req, res) => {
         counts,
         total_votes: pollVotes.length,
         my_vote: myVote ? Number(myVote.option_index) : null,
-        can_manage: isStaff ? canStaffMutateItem(perms, targetSections, p.created_by, req.user.id) : false,
+        can_manage: isStaff ? canStaffMutateItem(perms, targetSections, p.created_by, req.user.id, 'announce') : false,
       };
     })
     .filter(Boolean);
@@ -331,6 +437,18 @@ router.post('/classroom/offerings/:id/polls', requireAuth, async (req, res) => {
      VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb) RETURNING *`,
     [offeringId, req.user.id, req.user.name, question, JSON.stringify(options), JSON.stringify(targetRes.sections)]
   );
+  const offMeta = await getOfferingCourseMeta(db, offeringId);
+  const cCode = offMeta?.courseCode || 'COURSE';
+  await notifyCourseAudience({
+    db,
+    offeringId,
+    targetSections: targetRes.sections,
+    eventType: 'POLL_CREATED',
+    title: `${cCode}: New Poll — ${question.slice(0, 120)}`,
+    body: `${req.user.name} posted a live poll (${options.length} options). Vote in Stream.`,
+    linkPath: `/classroom/${offeringId}?tab=stream`,
+    actorUserId: req.user.id,
+  });
   res.status(201).json({ message: 'Poll published.', poll: ins.rows[0] });
 });
 
@@ -389,7 +507,7 @@ router.patch('/classroom/polls/:id/close', requireAuth, async (req, res) => {
   }
   const p = pollRes.rows[0];
   const perms = await getCourseStaffPermissions(db, Number(p.offering_id), req.user);
-  if (!canStaffMutateItem(perms, p.target_sections, p.created_by, req.user.id)) {
+  if (!canStaffMutateItem(perms, p.target_sections, p.created_by, req.user.id, 'announce')) {
     res.status(403).json({ detail: 'Read-only: cannot close this poll.' });
     return;
   }
@@ -407,7 +525,7 @@ router.delete('/classroom/polls/:id', requireAuth, async (req, res) => {
   }
   const p = pollRes.rows[0];
   const perms = await getCourseStaffPermissions(db, Number(p.offering_id), req.user);
-  if (!canStaffMutateItem(perms, p.target_sections, p.created_by, req.user.id)) {
+  if (!canStaffMutateItem(perms, p.target_sections, p.created_by, req.user.id, 'announce')) {
     res.status(403).json({ detail: 'Read-only: cannot delete this poll.' });
     return;
   }
@@ -425,7 +543,9 @@ router.get('/classroom/offerings/:id/office-hours', requireAuth, async (req, res
     res.status(400).json({ detail: 'Invalid offering ID' });
     return;
   }
-  const [slotsRes, bookingsRes] = await Promise.all([
+  const [perms, enrollment, slotsRes, bookingsRes] = await Promise.all([
+    getCourseStaffPermissions(db, offeringId, req.user),
+    getStudentEnrollment(db, offeringId, req.user),
     db.query(
       `SELECT * FROM office_hour_slots WHERE offering_id = $1 AND ends_at >= NOW() - INTERVAL '7 days' ORDER BY starts_at ASC`,
       [offeringId]
@@ -437,13 +557,19 @@ router.get('/classroom/offerings/:id/office-hours', requireAuth, async (req, res
       [offeringId]
     ),
   ]);
+  const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
+  if (!isStaff && !enrollment) {
+    res.status(403).json({ detail: 'Not enrolled in this classroom.' });
+    return;
+  }
+  const showStaffView = isStaff && req.query.preview !== 'student';
   const slots = slotsRes.rows.map((s) => {
     const slotBookings = bookingsRes.rows.filter((b) => Number(b.slot_id) === Number(s.id));
     return {
       ...s,
       booked_count: slotBookings.length,
       my_booking: slotBookings.find((b) => Number(b.student_id) === Number(req.user.id)) || null,
-      bookings: slotBookings,
+      bookings: showStaffView ? slotBookings : [],
     };
   });
   res.json({ slots });
@@ -500,27 +626,72 @@ router.post('/classroom/office-hours/:id/book', requireAuth, async (req, res) =>
     res.status(403).json({ detail: 'Only enrolled students can book office hours.' });
     return;
   }
-  const cntRes = await db.query('SELECT COUNT(*)::int AS cnt FROM office_hour_bookings WHERE slot_id = $1', [slotId]);
-  if (Number(cntRes.rows[0]?.cnt || 0) >= Number(slot.max_bookings || 1)) {
-    res.status(409).json({ detail: 'This office hour slot is full.' });
+  const booked = await withTransaction(db, async (tx) => {
+    const locked = await tx.query(
+      'SELECT id, max_bookings FROM office_hour_slots WHERE id = $1 FOR UPDATE',
+      [slotId]
+    );
+    if (locked.rowCount === 0) return { error: 404, detail: 'Slot not found' };
+    const existingMine = await tx.query(
+      'SELECT id FROM office_hour_bookings WHERE slot_id = $1 AND student_id = $2 LIMIT 1',
+      [slotId, req.user.id]
+    );
+    if (existingMine.rowCount === 0) {
+      const cntRes = await tx.query('SELECT COUNT(*)::int AS cnt FROM office_hour_bookings WHERE slot_id = $1', [slotId]);
+      if (Number(cntRes.rows[0]?.cnt || 0) >= Number(locked.rows[0]?.max_bookings || 1)) {
+        return { error: 409, detail: 'This office hour slot is full.' };
+      }
+    }
+    await tx.query(
+      `INSERT INTO office_hour_bookings (slot_id, student_id, student_name, student_email, topic)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (slot_id, student_id) DO UPDATE SET topic = EXCLUDED.topic`,
+      [slotId, req.user.id, req.user.name, req.user.email, String(req.body?.topic || 'Course Doubt').trim().slice(0, 240)]
+    );
+    return { ok: true };
+  });
+  if (booked.error) {
+    res.status(booked.error).json({ detail: booked.detail });
     return;
   }
-  await db.query(
-    `INSERT INTO office_hour_bookings (slot_id, student_id, student_name, student_email, topic)
-     VALUES ($1, $2, $3, $4, $5)
-     ON CONFLICT (slot_id, student_id) DO UPDATE SET topic = EXCLUDED.topic`,
-    [slotId, req.user.id, req.user.name, req.user.email, String(req.body?.topic || 'Course Doubt').trim()]
-  );
+  if (slot.professor_id && Number(slot.professor_id) !== Number(req.user.id)) {
+    const offMeta = await getOfferingCourseMeta(db, Number(slot.offering_id));
+    const cCode = offMeta?.courseCode || 'COURSE';
+    await notifyUser({
+      db,
+      userId: slot.professor_id,
+      offeringId: Number(slot.offering_id),
+      type: 'OFFICE_HOUR_BOOKED',
+      title: `${cCode}: Office Hour Booked by ${req.user.name}`,
+      body: `Topic: ${String(req.body?.topic || 'Course Doubt').trim()} (${new Date(slot.starts_at).toLocaleString()})`,
+      linkPath: `/classroom/${slot.offering_id}?tab=people`,
+    });
+  }
   res.status(201).json({ message: 'Office hour slot booked!' });
 });
 
 router.delete('/classroom/office-hours/:id/book', requireAuth, async (req, res) => {
   const db = await getDb();
   const slotId = parsePositiveInt(req.params.id);
-  await db.query('DELETE FROM office_hour_bookings WHERE slot_id = $1 AND student_id = $2', [
-    slotId,
-    req.user.id,
-  ]);
+  const slotRes = await db.query('SELECT offering_id, professor_id, starts_at FROM office_hour_slots WHERE id = $1 LIMIT 1', [slotId]);
+  const del = await db.query(
+    'DELETE FROM office_hour_bookings WHERE slot_id = $1 AND student_id = $2 RETURNING id',
+    [slotId, req.user.id]
+  );
+  if (del.rowCount > 0 && slotRes.rowCount > 0 && slotRes.rows[0].professor_id) {
+    const slot = slotRes.rows[0];
+    const offMeta = await getOfferingCourseMeta(db, Number(slot.offering_id));
+    const cCode = offMeta?.courseCode || 'COURSE';
+    await notifyUser({
+      db,
+      userId: slot.professor_id,
+      offeringId: Number(slot.offering_id),
+      type: 'OFFICE_HOUR_CANCELLED',
+      title: `${cCode}: Office Hour Cancelled by ${req.user.name}`,
+      body: `${req.user.name} cancelled their booking for ${new Date(slot.starts_at).toLocaleString()}.`,
+      linkPath: `/classroom/${slot.offering_id}?tab=people`,
+    });
+  }
   res.json({ message: 'Booking cancelled.' });
 });
 
@@ -545,7 +716,7 @@ router.delete('/classroom/office-hours/:id', requireAuth, async (req, res) => {
  * 6. GOOGLE CALENDAR / ICS FEED SYNC
  * ========================================================================== */
 router.get('/classroom/calendar/link', requireAuth, async (req, res) => {
-  const token = signCalendarToken(req.user.id);
+  const token = signCalendarToken(req.user.id, req.user.token_version || 1);
   const icsUrl = `${PUBLIC_BASE_URL}/classroom/calendar/${token}.ics`;
   const googleSubscribeUrl = `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(
     icsUrl.replace(/^https?:\/\//i, 'webcal://')
@@ -558,32 +729,46 @@ router.get('/classroom/calendar/link', requireAuth, async (req, res) => {
 
 router.get('/classroom/calendar/:token.ics', async (req, res) => {
   const db = await getDb();
-  const userId = verifyCalendarToken(req.params.token);
-  if (!userId) {
+  const tokenInfo = verifyCalendarTokenDetailed(req.params.token);
+  if (!tokenInfo) {
     res.status(403).send('Invalid or expired calendar subscription token.');
     return;
   }
 
-  const userRes = await db.query('SELECT id, email, name, is_admin, admin_role FROM users WHERE id = $1 LIMIT 1', [
-    userId,
-  ]);
-  if (userRes.rowCount === 0) {
-    res.status(404).send('User not found.');
+  const userRes = await db.query(
+    'SELECT id, email, name, is_admin, admin_role, email_verified, id_verified, is_active, token_version FROM users WHERE id = $1 LIMIT 1',
+    [tokenInfo.userId]
+  );
+  if (userRes.rowCount === 0 || userRes.rows[0].is_active === false) {
+    res.status(403).send('Calendar subscription is inactive or revoked.');
     return;
   }
   const u = userRes.rows[0];
+  if (
+    tokenInfo.tokenVersion !== null &&
+    Number(u.token_version || 1) !== Number(tokenInfo.tokenVersion)
+  ) {
+    res.status(403).send('Calendar subscription token has been revoked.');
+    return;
+  }
+  const isVerifiedAccount = Boolean(u.email_verified && u.id_verified);
   const appOrigin = resolveFrontendAppUrl();
 
   const [enrRes, instRes, taRes] = await Promise.all([
     db.query(
-      'SELECT offering_id, section FROM course_enrollments WHERE student_id = $1 OR LOWER(student_email) = LOWER($2)',
+      `SELECT ce.offering_id, ce.section
+       FROM course_enrollments ce
+       JOIN course_offerings co ON co.id = ce.offering_id
+       WHERE co.is_released = TRUE AND (ce.student_id = $1 OR LOWER(ce.student_email) = LOWER($2))`,
       [u.id, u.email]
     ),
     db.query('SELECT offering_id FROM course_instructors WHERE professor_id = $1', [u.id]),
-    db.query('SELECT offering_id FROM course_tas WHERE user_id = $1 OR LOWER(public_email) = LOWER($2)', [
-      u.id,
-      u.email,
-    ]),
+    isVerifiedAccount
+      ? db.query('SELECT offering_id FROM course_tas WHERE user_id = $1 OR LOWER(public_email) = LOWER($2)', [
+          u.id,
+          u.email,
+        ])
+      : db.query('SELECT offering_id FROM course_tas WHERE user_id = $1', [u.id]),
   ]);
 
   const staffOffIds = new Set([
@@ -628,7 +813,7 @@ router.get('/classroom/calendar/:token.ics', async (req, res) => {
       startIso: new Date(startMs).toISOString(),
       endIso: new Date(startMs + 60 * 60 * 1000).toISOString(),
       location: 'Learn JKLU Classroom',
-      url: `${appOrigin}/classroom?offeringId=${oid}`,
+      url: `${appOrigin}/classroom/${oid}?tab=classwork`,
     });
   }
 
@@ -643,6 +828,7 @@ router.get('/classroom/calendar/:token.ics', async (req, res) => {
 router.post(
   '/classroom/assignments/:id/submit-file',
   requireAuth,
+  uploadLimiter,
   submissionBinaryUpload.single('file'),
   async (req, res) => {
     const db = await getDb();
@@ -711,6 +897,7 @@ router.post(
 
     const cleanName = path.basename(req.file.originalname || 'submission.bin').slice(0, 180);
     const notes = req.body?.submission_notes ? String(req.body.submission_notes).trim().slice(0, 1500) : null;
+    const detected = detectSafeBufferMime(req.file.buffer, cleanName);
 
     const upRes = await db.query(
       `INSERT INTO assignment_submissions (
@@ -741,7 +928,7 @@ router.post(
         req.user.email,
         req.user.roll_no || null,
         cleanName,
-        req.file.mimetype || 'application/octet-stream',
+        detected.mime,
         req.file.buffer,
         req.file.size,
         notes,
@@ -767,7 +954,7 @@ router.post(
         nativeUrl,
         notes,
         cleanName,
-        req.file.mimetype || 'application/octet-stream',
+        detected.mime,
         req.file.size,
         req.user.id,
       ]
@@ -776,18 +963,19 @@ router.post(
     if (activeGroupId && groupMembers.length > 0) {
       for (const gm of groupMembers) {
         if (Number(gm.student_id) === Number(req.user.id)) continue;
-        await db.query(
+        // Store reference metadata without duplicating raw BYTEA across every teammate
+        const tmUp = await db.query(
           `INSERT INTO assignment_submissions (
              assignment_id, student_id, student_name, student_email,
              submission_url, file_name, file_mime, file_data, file_size,
              upload_mode, submission_notes, is_late, late_minutes, late_penalty_applied,
-             group_id, submitted_at, updated_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'NATIVE_UPLOAD', $10, $11, $12, $13, $14, NOW(), NOW())
+             group_id, version_count, submitted_at, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, 'NATIVE_UPLOAD', $9, $10, $11, $12, $13, 1, NOW(), NOW())
            ON CONFLICT (assignment_id, student_id) DO UPDATE SET
              submission_url = EXCLUDED.submission_url,
              file_name = EXCLUDED.file_name,
              file_mime = EXCLUDED.file_mime,
-             file_data = EXCLUDED.file_data,
+             file_data = NULL,
              file_size = EXCLUDED.file_size,
              upload_mode = 'NATIVE_UPLOAD',
              submission_notes = EXCLUDED.submission_notes,
@@ -795,8 +983,11 @@ router.post(
              late_minutes = EXCLUDED.late_minutes,
              late_penalty_applied = EXCLUDED.late_penalty_applied,
              group_id = EXCLUDED.group_id,
+             version_count = COALESCE(assignment_submissions.version_count, 1) + 1,
              submitted_at = NOW(),
-             updated_at = NOW()`,
+             updated_at = NOW()
+           WHERE assignment_submissions.marks_obtained IS NULL
+           RETURNING id, version_count`,
           [
             assignmentId,
             gm.student_id,
@@ -805,7 +996,6 @@ router.post(
             nativeUrl,
             cleanName,
             req.file.mimetype || 'application/octet-stream',
-            req.file.buffer,
             req.file.size,
             notes,
             isLate,
@@ -814,18 +1004,35 @@ router.post(
             activeGroupId,
           ]
         );
+        if (tmUp.rowCount > 0) {
+          await db.query(
+            `INSERT INTO submission_versions (submission_id, version_no, submission_url, submission_notes, file_name, file_mime, file_size, submitted_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [
+              tmUp.rows[0].id,
+              Number(tmUp.rows[0].version_count || 1),
+              nativeUrl,
+              notes,
+              cleanName,
+              req.file.mimetype || 'application/octet-stream',
+              req.file.size,
+              req.user.id,
+            ]
+          );
+        }
       }
     }
 
     if (isLate && !isStaff) {
       const lateLabel = formatLateDuration(lateMinutes);
-      void notifyCourseInstructors({
+      await notifyCourseInstructors({
         db,
         offeringId: Number(asgn.offering_id),
+        section: enrollment?.section || 'Sec A',
         type: 'LATE_SUBMISSION',
         title: `Late submission: ${asgn.title}`,
         body: `${req.user.name} submitted "${cleanName}" (${lateLabel}).`,
-        linkPath: `/classroom?offeringId=${asgn.offering_id}`,
+        linkPath: `/classroom/${asgn.offering_id}?tab=classwork`,
       });
     }
 
@@ -849,22 +1056,31 @@ router.get('/classroom/submissions/:id/file', requireAuth, async (req, res) => {
     return;
   }
   const fileRes = await db.query(
-    'SELECT file_name, file_mime, file_data FROM assignment_submissions WHERE id = $1 LIMIT 1',
+    'SELECT assignment_id, group_id, file_name, file_mime, file_data FROM assignment_submissions WHERE id = $1 LIMIT 1',
     [submissionId]
   );
-  const row = fileRes.rows[0];
+  let row = fileRes.rows[0];
+  if (row && !row.file_data && row.group_id) {
+    const grpFile = await db.query(
+      'SELECT file_name, file_mime, file_data FROM assignment_submissions WHERE assignment_id = $1 AND group_id = $2 AND file_data IS NOT NULL LIMIT 1',
+      [row.assignment_id, row.group_id]
+    );
+    if (grpFile.rowCount > 0) row = grpFile.rows[0];
+  }
   if (!row || !row.file_data) {
     res.status(404).json({ detail: 'No binary file uploaded for this submission.' });
     return;
   }
-  const mime = row.file_mime || 'application/octet-stream';
-  const disp = mime === 'application/pdf' || mime.startsWith('image/') ? 'inline' : 'attachment';
-  res.setHeader('Content-Type', mime);
+  const fileBuf = Buffer.from(row.file_data);
+  const safe = detectSafeBufferMime(fileBuf, row.file_name);
+  const disp = safe.allowInline ? 'inline' : 'attachment';
+  res.setHeader('Content-Type', safe.mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader(
     'Content-Disposition',
     `${disp}; filename="${safeContentDispositionFilename(row.file_name || 'submission.bin')}"`
   );
-  res.send(Buffer.from(row.file_data));
+  res.send(fileBuf);
 });
 
 router.get('/classroom/submissions/:id/versions', requireAuth, async (req, res) => {
@@ -886,7 +1102,11 @@ router.get('/classroom/submissions/:id/versions', requireAuth, async (req, res) 
   res.json({ versions: vers.rows });
 });
 
-router.get('/classroom/assignments/:id/submissions-zip', requireAuth, async (req, res) => {
+router.get('/classroom/assignments/:id/submissions-zip', requireAuth, batchDownloadLimiter, async (req, res) => {
+  if (getBatchZipCount() >= MAX_ACTIVE_BATCH_ZIPS) {
+    res.status(503).json({ detail: 'Batch ZIP builder is busy. Please retry in a few seconds.' });
+    return;
+  }
   const db = await getDb();
   const assignmentId = parsePositiveInt(req.params.id);
   if (!assignmentId) {
@@ -907,53 +1127,66 @@ router.get('/classroom/assignments/:id/submissions-zip', requireAuth, async (req
     return;
   }
 
-  const sectionFilter = req.query.section && req.query.section !== 'ALL' ? String(req.query.section).trim() : null;
-  const [subsRes, enrRes] = await Promise.all([
-    db.query('SELECT * FROM assignment_submissions WHERE assignment_id = $1 ORDER BY student_roll_no ASC NULLS LAST', [
-      assignmentId,
-    ]),
-    db.query('SELECT student_id, student_email, section FROM course_enrollments WHERE offering_id = $1', [
-      Number(asgn.offering_id),
-    ]),
-  ]);
+  incrementBatchZipCount();
+  try {
+    const sectionFilter = req.query.section && req.query.section !== 'ALL' ? String(req.query.section).trim() : null;
+    const [subsRes, enrRes] = await Promise.all([
+      db.query('SELECT * FROM assignment_submissions WHERE assignment_id = $1 ORDER BY student_roll_no ASC NULLS LAST', [
+        assignmentId,
+      ]),
+      db.query('SELECT student_id, student_email, section FROM course_enrollments WHERE offering_id = $1', [
+        Number(asgn.offering_id),
+      ]),
+    ]);
 
-  const secMap = buildStudentSectionMap(enrRes.rows);
+    const secMap = buildStudentSectionMap(enrRes.rows);
 
-  const zip = new JSZip();
-  const manifestLines = ['RollNo,Name,Email,Section,Mode,SubmittedAt,Late,URL'];
+    const zip = new JSZip();
+    const manifestLines = ['RollNo,Name,Email,Section,Mode,SubmittedAt,Late,URL'];
+    const MAX_ZIP_BYTES = 80 * 1024 * 1024;
+    let totalZipBytes = 0;
 
-  for (const s of subsRes.rows) {
-    const stuSec = secMap.resolve(s.student_id, s.student_email);
-    if (sectionFilter && stuSec.toLowerCase() !== sectionFilter.toLowerCase()) continue;
-    if (!canStaffGradeTarget(perms, asgn.target_sections, stuSec)) continue;
+    for (const s of subsRes.rows) {
+      const stuSec = secMap.resolve(s.student_id, s.student_email);
+      if (sectionFilter && stuSec.toLowerCase() !== sectionFilter.toLowerCase()) continue;
+      if (!canStaffGradeTarget(perms, asgn.target_sections, stuSec)) continue;
 
-    manifestLines.push(
-      [
-        csvCell(s.student_roll_no || ''),
-        csvCell(s.student_name || ''),
-        csvCell(s.student_email || ''),
-        csvCell(stuSec),
-        csvCell(s.upload_mode || ''),
-        csvCell(s.submitted_at ? new Date(s.submitted_at).toISOString() : ''),
-        csvCell(s.is_late ? 'YES' : 'NO'),
-        csvCell(s.submission_url || ''),
-      ].join(',')
-    );
+      manifestLines.push(
+        [
+          csvCell(s.student_roll_no || ''),
+          csvCell(s.student_name || ''),
+          csvCell(s.student_email || ''),
+          csvCell(stuSec),
+          csvCell(s.upload_mode || ''),
+          csvCell(s.submitted_at ? new Date(s.submitted_at).toISOString() : ''),
+          csvCell(s.is_late ? 'YES' : 'NO'),
+          csvCell(s.submission_url || ''),
+        ].join(',')
+      );
 
-    if (s.file_data) {
-      const prefix = `${(s.student_roll_no || `stu_${s.student_id}`).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-      const fname = path.basename(s.file_name || 'submission.bin').replace(/[^a-zA-Z0-9._-]/g, '_');
-      zip.file(`${prefix}_${fname}`, Buffer.from(s.file_data));
+      if (s.file_data) {
+        const buf = Buffer.from(s.file_data);
+        if (totalZipBytes + buf.length > MAX_ZIP_BYTES) {
+          continue;
+        }
+        totalZipBytes += buf.length;
+        const prefix = `${(s.student_roll_no || `stu_${s.student_id}`).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+        const fname = path.basename(s.file_name || 'submission.bin').replace(/[^a-zA-Z0-9._-]/g, '_');
+        zip.file(`${prefix}_${fname}`, buf);
+      }
     }
+
+    zip.file('links_manifest.csv', manifestLines.join('\r\n'));
+    const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+    const zipFilename = safeContentDispositionFilename(`${asgn.title || 'submissions'}_bundle.zip`);
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
+    res.send(zipBuf);
+  } finally {
+    decrementBatchZipCount();
   }
-
-  zip.file('links_manifest.csv', manifestLines.join('\r\n'));
-  const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-  const zipFilename = safeContentDispositionFilename(`${asgn.title || 'submissions'}_bundle.zip`);
-
-  res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
-  res.send(zipBuf);
 });
 
 router.post('/classroom/assignments/:id/clone', requireAuth, async (req, res) => {
@@ -969,6 +1202,18 @@ router.post('/classroom/assignments/:id/clone', requireAuth, async (req, res) =>
     return;
   }
   const orig = origRes.rows[0];
+  const srcPerms = await getCourseStaffPermissions(db, Number(orig.offering_id), req.user);
+  const canReadSource =
+    srcPerms.can_manage_course || srcPerms.can_announce || srcPerms.can_grade;
+  const origTargets = parseSectionsList(orig.target_sections, ['ALL']);
+  const canSeeSourceTargets =
+    srcPerms.is_admin ||
+    origTargets.includes('ALL') ||
+    origTargets.some((sec) => canStaffAccessSection(srcPerms, sec));
+  if (!canReadSource || !canSeeSourceTargets) {
+    res.status(403).json({ detail: 'Not authorized to read the source assignment.' });
+    return;
+  }
   const targetOfferingId = parsePositiveInt(req.body?.target_offering_id) || Number(orig.offering_id);
   const perms = await getCourseStaffPermissions(db, targetOfferingId, req.user);
   if (!perms.can_announce && !perms.can_manage_course) {
@@ -977,7 +1222,11 @@ router.post('/classroom/assignments/:id/clone', requireAuth, async (req, res) =>
   }
   const nextTitle = String(req.body?.title || `${orig.title} (Copy)`).trim();
   const targetRes = resolvePostTargetsForStaff(perms, orig.target_sections);
-  const nextTargets = targetRes.ok ? targetRes.sections : ['ALL'];
+  if (!targetRes.ok) {
+    res.status(403).json({ detail: targetRes.error || 'Not authorized for target sections.' });
+    return;
+  }
+  const nextTargets = targetRes.sections;
 
   const ins = await db.query(
     `INSERT INTO classroom_assignments (
@@ -1025,14 +1274,24 @@ router.get('/classroom/assignments/:id/groups', requireAuth, async (req, res) =>
     res.status(400).json({ detail: 'Invalid assignment ID' });
     return;
   }
-  const asgnRes = await db.query('SELECT id, offering_id, max_group_size, is_group_assignment FROM classroom_assignments WHERE id = $1 LIMIT 1', [
-    assignmentId,
-  ]);
+  const asgnRes = await db.query(
+    'SELECT id, offering_id, max_group_size, is_group_assignment, target_sections FROM classroom_assignments WHERE id = $1 LIMIT 1',
+    [assignmentId]
+  );
   if (asgnRes.rowCount === 0) {
     res.status(404).json({ detail: 'Assignment not found' });
     return;
   }
   const asgn = asgnRes.rows[0];
+  const [perms, enrollment] = await Promise.all([
+    getCourseStaffPermissions(db, Number(asgn.offering_id), req.user),
+    getStudentEnrollment(db, Number(asgn.offering_id), req.user),
+  ]);
+  const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
+  if (!isStaff && !enrollment) {
+    res.status(403).json({ detail: 'Not enrolled in this classroom.' });
+    return;
+  }
   const [groupsRes, membersRes] = await Promise.all([
     db.query('SELECT * FROM assignment_groups WHERE assignment_id = $1 ORDER BY created_at ASC', [assignmentId]),
     db.query('SELECT * FROM assignment_group_members WHERE assignment_id = $1 ORDER BY joined_at ASC', [assignmentId]),
@@ -1044,7 +1303,17 @@ router.get('/classroom/assignments/:id/groups', requireAuth, async (req, res) =>
     const gid = Number(m.group_id);
     if (Number(m.student_id) === Number(req.user.id)) myGroupId = gid;
     if (!membersByGroup.has(gid)) membersByGroup.set(gid, []);
-    membersByGroup.get(gid).push(m);
+    membersByGroup.get(gid).push(
+      isStaff
+        ? m
+        : {
+            id: m.id,
+            group_id: m.group_id,
+            student_id: m.student_id,
+            student_name: m.student_name,
+            role: m.role,
+          }
+    );
   }
 
   const groups = groupsRes.rows.map((g) => ({
@@ -1074,6 +1343,10 @@ router.post('/classroom/assignments/:id/groups', requireAuth, async (req, res) =
     return;
   }
   const asgn = asgnRes.rows[0];
+  if (!asgn.is_group_assignment) {
+    res.status(400).json({ detail: 'Group formation is not enabled for this assignment.' });
+    return;
+  }
   const offeringId = Number(asgn.offering_id);
   const [perms, enrollment] = await Promise.all([
     getCourseStaffPermissions(db, offeringId, req.user),
@@ -1082,6 +1355,10 @@ router.post('/classroom/assignments/:id/groups', requireAuth, async (req, res) =
   const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
   if (!isStaff && !enrollment) {
     res.status(403).json({ detail: 'Only enrolled students can form assignment groups.' });
+    return;
+  }
+  if (!isStaff && !canStudentViewTargets(enrollment?.section || 'Sec A', asgn.target_sections)) {
+    res.status(403).json({ detail: 'Assignment belongs to a different section.' });
     return;
   }
 
@@ -1198,6 +1475,16 @@ router.delete('/classroom/groups/:id/leave', requireAuth, async (req, res) => {
     res.status(403).json({ detail: 'Group is locked by instructor; ask faculty to unlock or remove you.' });
     return;
   }
+  const subCheck = await db.query(
+    'SELECT id, marks_obtained FROM assignment_submissions WHERE assignment_id = $1 AND (student_id = $2 OR group_id = $3) LIMIT 1',
+    [grp.assignment_id, req.user.id, groupId]
+  );
+  if (subCheck.rowCount > 0) {
+    res.status(409).json({
+      detail: 'Cannot leave this group because a group submission or grade already exists. Contact faculty to adjust members.',
+    });
+    return;
+  }
   await db.query('DELETE FROM assignment_group_members WHERE group_id = $1 AND student_id = $2', [
     groupId,
     req.user.id,
@@ -1214,7 +1501,10 @@ router.delete('/classroom/groups/:id/leave', requireAuth, async (req, res) => {
 router.patch('/classroom/groups/:id/lock', requireAuth, async (req, res) => {
   const db = await getDb();
   const groupId = parsePositiveInt(req.params.id);
-  const grpRes = await db.query('SELECT * FROM assignment_groups WHERE id = $1 LIMIT 1', [groupId]);
+  const grpRes = await db.query(
+    'SELECT ag.*, ca.target_sections FROM assignment_groups ag JOIN classroom_assignments ca ON ca.id = ag.assignment_id WHERE ag.id = $1 LIMIT 1',
+    [groupId]
+  );
   if (grpRes.rowCount === 0) {
     res.status(404).json({ detail: 'Group not found' });
     return;
@@ -1251,12 +1541,23 @@ router.post('/classroom/groups/:id/members', requireAuth, async (req, res) => {
     res.status(403).json({ detail: 'Only instructors can manually add students to a group.' });
     return;
   }
-  const uRes = await db.query('SELECT id, name, email FROM users WHERE LOWER(email) = $1 LIMIT 1', [email]);
-  if (uRes.rowCount === 0) {
-    res.status(404).json({ detail: 'Student account not found.' });
+  const enrCheck = await db.query(
+    `SELECT ce.section, u.id, u.name, u.email
+     FROM course_enrollments ce
+     JOIN users u ON (u.id = ce.student_id OR LOWER(u.email) = LOWER(ce.student_email))
+     WHERE ce.offering_id = $1 AND LOWER(ce.student_email) = $2
+     LIMIT 1`,
+    [grp.offering_id, email]
+  );
+  if (enrCheck.rowCount === 0) {
+    res.status(404).json({ detail: 'Student is not enrolled in this classroom.' });
     return;
   }
-  const stu = uRes.rows[0];
+  const stu = enrCheck.rows[0];
+  if (!canStaffAccessSection(perms, stu.section || 'Sec A')) {
+    res.status(403).json({ detail: 'Student belongs to a section outside your teaching scope.' });
+    return;
+  }
   const dup = await db.query(
     'SELECT group_id FROM assignment_group_members WHERE assignment_id = $1 AND student_id = $2 LIMIT 1',
     [grp.assignment_id, stu.id]
@@ -1304,7 +1605,7 @@ router.delete('/classroom/groups/:id/members/:studentId', requireAuth, async (re
 /* ============================================================================
  * 9. BUILT-IN PLAGIARISM / SIMILARITY CHECK (TEXT, CODE & FILE HASHES)
  * ========================================================================== */
-router.get('/classroom/assignments/:id/similarity', requireAuth, async (req, res) => {
+router.get('/classroom/assignments/:id/similarity', requireAuth, catalogBulkLimiter, async (req, res) => {
   const db = await getDb();
   const assignmentId = parsePositiveInt(req.params.id);
   if (!assignmentId) {
@@ -1327,30 +1628,37 @@ router.get('/classroom/assignments/:id/similarity', requireAuth, async (req, res
 
   const sectionFilter =
     req.query.section && req.query.section !== 'ALL' ? String(req.query.section).trim() : null;
+  const cacheKey = `similarity:${assignmentId}:${sectionFilter || 'ALL'}:${perms.is_admin ? 'ADM' : (perms.assigned_sections || []).join(',')}`;
 
-  const [subsRes, enrRes] = await Promise.all([
-    db.query(
-      `SELECT id, student_id, student_name, student_email, student_roll_no,
-              submission_notes, file_name, file_mime, file_data, file_sha256, group_id
-       FROM assignment_submissions
-       WHERE assignment_id = $1`,
-      [assignmentId]
-    ),
-    db.query(
-      'SELECT student_id, student_email, section FROM course_enrollments WHERE offering_id = $1',
-      [Number(asgn.offering_id)]
-    ),
-  ]);
+  const report = await getOrSetCache(cacheKey, 60 * 1000, async () => {
+    const [subsRes, enrRes] = await Promise.all([
+      db.query(
+        `SELECT id, student_id, student_name, student_email, student_roll_no,
+                submission_notes, file_name, file_mime, file_size,
+                CASE WHEN COALESCE(file_size, 0) <= 524288 THEN file_data ELSE NULL END AS file_data,
+                file_sha256, group_id
+         FROM assignment_submissions
+         WHERE assignment_id = $1
+         ORDER BY submitted_at DESC NULLS LAST
+         LIMIT 250`,
+        [assignmentId]
+      ),
+      db.query(
+        'SELECT student_id, student_email, section FROM course_enrollments WHERE offering_id = $1',
+        [Number(asgn.offering_id)]
+      ),
+    ]);
 
-  const secMap = buildStudentSectionMap(enrRes.rows);
+    const secMap = buildStudentSectionMap(enrRes.rows);
+    const scopedSubs = subsRes.rows.filter((s) => {
+      const stuSec = secMap.resolve(s.student_id, s.student_email);
+      if (sectionFilter && stuSec.toLowerCase() !== sectionFilter.toLowerCase()) return false;
+      return canStaffGradeTarget(perms, asgn.target_sections, stuSec);
+    });
 
-  const scopedSubs = subsRes.rows.filter((s) => {
-    const stuSec = secMap.resolve(s.student_id, s.student_email);
-    if (sectionFilter && stuSec.toLowerCase() !== sectionFilter.toLowerCase()) return false;
-    return canStaffGradeTarget(perms, asgn.target_sections, stuSec);
+    return computeAssignmentSimilarity(scopedSubs, 40);
   });
 
-  const report = computeAssignmentSimilarity(scopedSubs, 40);
   res.json(report);
 });
 

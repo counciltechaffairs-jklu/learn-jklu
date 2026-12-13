@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Loader from '@/components/ui/Loader';
+import { API } from '@/utils/api';
 
 interface MobilePdfViewerProps {
   url: string;
@@ -29,13 +30,12 @@ const MobilePdfViewer: React.FC<MobilePdfViewerProps> = ({ url, token, onBlobUrl
       }
 
       try {
-        const authToken = token || (typeof window !== 'undefined' ? localStorage.getItem('token') : '') || '';
-        const res = await fetch(url, {
-          headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+        const res = await API.client.get(url, {
+          responseType: 'arraybuffer',
           signal: controller.signal,
+          ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
         });
-        if (!res.ok) throw new Error('Failed to load PDF');
-        const data = await res.arrayBuffer();
+        const data = res.data as ArrayBuffer;
         if (cancelled) return;
 
         createdBlobUrl = URL.createObjectURL(new Blob([data], { type: 'application/pdf' }));

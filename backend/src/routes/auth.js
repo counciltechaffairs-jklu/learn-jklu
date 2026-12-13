@@ -2,11 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { getDb, withTransaction } from '../config/db.js';
 import { invalidateCachePrefix, checkRateLimitWindow } from '../config/cache.js';
-import { JWT_SECRET, parsePositiveInt } from '../config/env.js';
+import { IS_PRODUCTION, JWT_SECRET, parsePositiveInt } from '../config/env.js';
 import { verifyPasswordNonBlocking, hashPasswordNonBlocking } from '../config/cryptoPool.js';
 import {
   signUserToken,
   formatUserResponse,
+  getAuthenticatedUser,
   requireAuth,
   requireFullAdmin,
   canAccessAdminPanel,
@@ -17,16 +18,19 @@ import {
 import {
   apiLimiter,
   authLimiter,
+  registerLimiter,
   uploadLimiter,
   profileWriteLimiter,
 } from '../middleware/rateLimiters.js';
 import { userUpload, validateUploadedFileMagic } from '../middleware/uploads.js';
 import { createAsyncRouter } from '../utils/routerHelper.js';
 import { writeAuditLog } from '../utils/security.js';
+import { sendResendEmail, renderNotificationEmailHtml } from '../utils/emailService.js';
 
 const router = createAsyncRouter();
 const usedCaptchaIds = new Map();
 let idCardColsEnsured = false;
+const DUMMY_BCRYPT_HASH = '$2a$10$CwTycUXWue0Thq9StjUM0uJ8wG5v3e0B9K9r6xG7dK6J3u4lZ0u1e';
 
 async function getTaOfferingIds(db, user) {
   if (!user) return [];
@@ -38,6 +42,67 @@ async function getTaOfferingIds(db, user) {
       )
     : await db.query('SELECT offering_id FROM course_tas WHERE user_id = $1', [user.id]);
   return res.rows.map((r) => Number(r.offering_id));
+}
+
+async function reconcileVerifiedStudentEnrollments(tx, user) {
+  await tx.query(
+    `UPDATE course_enrollments
+     SET student_id = $1,
+         student_name = COALESCE(student_name, $2)
+     WHERE student_id IS NULL
+       AND LOWER(student_email) = LOWER($3)`,
+    [user.id, user.name, user.email]
+  );
+
+  if (user.department) {
+    await tx.query(
+      `INSERT INTO course_enrollments (
+         offering_id, student_id, roll_no, student_name, student_email, section, enroll_source, attendance_pct
+       )
+       SELECT co.id, $1, $2, $3, $4, 'Sec A', 'AUTO_BATCH', NULL
+       FROM course_offerings co
+       WHERE co.is_released = TRUE
+         AND co.auto_enroll = TRUE
+         AND UPPER(co.programme) = UPPER($5)
+         AND (co.semester = 'ALL' OR ($6::text IS NOT NULL AND co.semester = $6::text))
+       ON CONFLICT (offering_id, student_email) DO NOTHING`,
+      [user.id, user.roll_no || null, user.name, user.email, user.department, user.year || null]
+    );
+  }
+}
+
+function hashEmailOtp(userId, code) {
+  return crypto
+    .createHmac('sha256', JWT_SECRET)
+    .update(`otp:${Number(userId)}:${String(code).trim()}`)
+    .digest('hex');
+}
+
+async function issueAndSendEmailOtp(db, user) {
+  const code = String(crypto.randomInt(100000, 999999));
+  const otpHash = hashEmailOtp(user.id, code);
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  await db.query(
+    'UPDATE users SET email_otp_hash = $1, email_otp_expires_at = $2 WHERE id = $3',
+    [otpHash, expiresAt, user.id]
+  );
+
+  const html = renderNotificationEmailHtml({
+    courseLabel: 'Learn JKLU Account Security',
+    heading: 'Verify Your @jklu.edu.in Email Address',
+    body: `Your 6-digit verification code is: ${code}\n\nThis code expires in 10 minutes. Enter it on your Student Dashboard to activate classroom enrollments.`,
+  });
+
+  const mailRes = await sendResendEmail({
+    db,
+    to: user.email,
+    subject: 'Learn JKLU — Email Verification Code',
+    html,
+    eventType: 'EMAIL_VERIFICATION_OTP',
+  });
+
+  const devOtp = !IS_PRODUCTION && !process.env.RESEND_API_KEY ? code : undefined;
+  return { sent: Boolean(mailRes?.ok), devOtp };
 }
 
 function signCaptchaPayload(id, answer, expiresAt) {
@@ -90,6 +155,13 @@ async function verifyHumanChallenge(req) {
     }
   }
 
+  if (IS_PRODUCTION && process.env.ALLOW_BUILTIN_CAPTCHA_IN_PROD !== 'true') {
+    return {
+      ok: false,
+      detail: 'Human verification service is not configured. Please contact support.',
+    };
+  }
+
   let challenge = req.body?.captcha_challenge;
   if (typeof challenge === 'string') {
     try {
@@ -121,6 +193,9 @@ async function verifyHumanChallenge(req) {
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
     return { ok: false, detail: 'Incorrect answer for "I am not a robot" check.' };
   }
+  if (!(await checkRateLimitWindow(`captcha:used:${String(id)}`, 1, 300))) {
+    return { ok: false, detail: 'Verification already used. Please check "I am not a robot" again.' };
+  }
   usedCaptchaIds.set(String(id), Number(expiresAt));
   return { ok: true };
 }
@@ -132,6 +207,10 @@ router.get('/captcha/challenge', apiLimiter, (_req, res) => {
   }
   if (process.env.TURNSTILE_SECRET_KEY) {
     res.json({ mode: 'turnstile' });
+    return;
+  }
+  if (IS_PRODUCTION && process.env.ALLOW_BUILTIN_CAPTCHA_IN_PROD !== 'true') {
+    res.status(503).json({ detail: 'Human verification service is not configured.' });
     return;
   }
   const a = crypto.randomInt(2, 15);
@@ -163,11 +242,6 @@ router.post('/login', authLimiter, async (req, res) => {
       res.status(400).json({ detail: 'Email and password are required' });
       return;
     }
-    if (!(await checkRateLimitWindow(`login:email:${email}`, 10, 900))) {
-      res.status(429).json({ detail: 'Too many login attempts for this account. Try again in 15 minutes.' });
-      return;
-    }
-
     const db = await getDb();
     const userRes = await db.query(
       `SELECT ${USER_AUTH_COLS} FROM users WHERE LOWER(email) = $1 LIMIT 1`,
@@ -175,12 +249,21 @@ router.post('/login', authLimiter, async (req, res) => {
     );
     const user = userRes.rowCount > 0 ? userRes.rows[0] : null;
     if (!user || user.is_active === false) {
+      await verifyPasswordNonBlocking(password, DUMMY_BCRYPT_HASH);
+      if (!(await checkRateLimitWindow(`login:fail:${email}`, 10, 900))) {
+        res.status(429).json({ detail: 'Too many login attempts for this account. Try again in 15 minutes.' });
+        return;
+      }
       res.status(401).json({ detail: 'Invalid email or password' });
       return;
     }
 
     const valid = await verifyPasswordNonBlocking(password, user.password_hash);
     if (!valid) {
+      if (!(await checkRateLimitWindow(`login:fail:${email}`, 10, 900))) {
+        res.status(429).json({ detail: 'Too many login attempts for this account. Try again in 15 minutes.' });
+        return;
+      }
       res.status(401).json({ detail: 'Invalid email or password' });
       return;
     }
@@ -214,11 +297,6 @@ router.post('/admin-login', authLimiter, async (req, res) => {
       res.status(400).json({ detail: 'Email and password are required' });
       return;
     }
-    if (!(await checkRateLimitWindow(`admin:email:${email}`, 8, 900))) {
-      res.status(429).json({ detail: 'Too many admin login attempts for this account. Try again in 15 minutes.' });
-      return;
-    }
-
     const db = await getDb();
     const userRes = await db.query(
       `SELECT ${USER_AUTH_COLS} FROM users WHERE LOWER(email) = $1 LIMIT 1`,
@@ -226,6 +304,11 @@ router.post('/admin-login', authLimiter, async (req, res) => {
     );
     const user = userRes.rowCount > 0 ? userRes.rows[0] : null;
     if (!user || user.is_active === false) {
+      await verifyPasswordNonBlocking(password, DUMMY_BCRYPT_HASH);
+      if (!(await checkRateLimitWindow(`admin:fail:${email}`, 8, 900))) {
+        res.status(429).json({ detail: 'Too many admin login attempts for this account. Try again in 15 minutes.' });
+        return;
+      }
       res.status(401).json({ detail: 'Invalid admin credentials' });
       return;
     }
@@ -233,6 +316,10 @@ router.post('/admin-login', authLimiter, async (req, res) => {
     const valid = await verifyPasswordNonBlocking(password, user.password_hash);
     const hasStaffLogin = canAccessAdminPanel(user) || getNormalizedRole(user) === 'professor';
     if (!valid || !hasStaffLogin) {
+      if (!(await checkRateLimitWindow(`admin:fail:${email}`, 8, 900))) {
+        res.status(429).json({ detail: 'Too many admin login attempts for this account. Try again in 15 minutes.' });
+        return;
+      }
       res.status(401).json({ detail: 'Invalid admin credentials' });
       return;
     }
@@ -251,7 +338,7 @@ router.post('/admin-login', authLimiter, async (req, res) => {
   }
 });
 
-router.post('/register', authLimiter, async (req, res) => {
+router.post('/register', registerLimiter, async (req, res) => {
   try {
     const captchaCheck = await verifyHumanChallenge(req);
     if (!captchaCheck.ok) {
@@ -273,8 +360,8 @@ router.post('/register', authLimiter, async (req, res) => {
       res.status(400).json({ detail: 'Please register using your official @jklu.edu.in email address' });
       return;
     }
-    if (password.length < 6) {
-      res.status(400).json({ detail: 'Password must be at least 6 characters' });
+    if (password.length < 8) {
+      res.status(400).json({ detail: 'Password must be at least 8 characters' });
       return;
     }
     if (password !== confirmPassword) {
@@ -296,45 +383,28 @@ router.post('/register', authLimiter, async (req, res) => {
     const year = req.body.year ? String(req.body.year).trim() : null;
     const batchYear = req.body.batch_year ? String(req.body.batch_year).trim() : null;
     const rollNo = req.body.roll_no ? String(req.body.roll_no).trim().toUpperCase() : null;
+    const emailVerified = !IS_PRODUCTION && !process.env.RESEND_API_KEY;
 
     const newUser = await withTransaction(db, async (tx) => {
       const inserted = await tx.query(
         `INSERT INTO users (email, name, password_hash, department, year, batch_year, roll_no, student_id, is_admin, email_verified, id_verified)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $7, FALSE, TRUE, FALSE)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $7, FALSE, $8, FALSE)
          RETURNING ${USER_COLS}`,
-        [email, name, hash, department, year, batchYear, rollNo]
+        [email, name, hash, department, year, batchYear, rollNo, emailVerified]
       );
       const created = inserted.rows[0];
 
-      // Reconcile pre-imported TCS iON roster rows ONLY by exact email (never by self-declared roll_no)
-      await tx.query(
-        `UPDATE course_enrollments
-         SET student_id = $1,
-             student_name = COALESCE(student_name, $2)
-         WHERE student_id IS NULL
-           AND LOWER(student_email) = LOWER($3)`,
-        [created.id, created.name, email]
-      );
-
-      // Auto-enroll newly registered student into released core offerings matching programme + semester
-      if (department) {
-        await tx.query(
-          `INSERT INTO course_enrollments (
-             offering_id, student_id, roll_no, student_name, student_email, section, enroll_source, attendance_pct
-           )
-           SELECT co.id, $1, $2, $3, $4, 'Sec A', 'AUTO_BATCH', NULL
-           FROM course_offerings co
-           WHERE co.is_released = TRUE
-             AND co.auto_enroll = TRUE
-             AND UPPER(co.programme) = UPPER($5)
-             AND (co.semester = 'ALL' OR ($6::text IS NOT NULL AND co.semester = $6::text))
-           ON CONFLICT (offering_id, student_email) DO NOTHING`,
-          [created.id, rollNo, created.name, email, department, year]
-        );
+      if (emailVerified) {
+        await reconcileVerifiedStudentEnrollments(tx, created);
       }
 
       return created;
     });
+
+    let otpNotice = null;
+    if (!emailVerified) {
+      otpNotice = await issueAndSendEmailOtp(db, newUser).catch(() => null);
+    }
 
     const taOfferingIds = await getTaOfferingIds(db, newUser);
     const access_token = signUserToken(newUser);
@@ -343,9 +413,13 @@ router.post('/register', authLimiter, async (req, res) => {
     invalidateCachePrefix('metrics:');
 
     res.json({
-      message: 'Registration successful',
+      message: emailVerified
+        ? 'Registration successful'
+        : 'Registration successful. Please verify your @jklu.edu.in email with the OTP sent to your inbox.',
       access_token,
       token_type: 'bearer',
+      email_verification_required: !emailVerified,
+      ...(otpNotice?.devOtp ? { dev_otp: otpNotice.devOtp } : {}),
       user: formatUserResponse(newUser, taOfferingIds),
     });
   } catch (err) {
@@ -617,7 +691,102 @@ router.post('/change-password', requireAuth, profileWriteLimiter, async (req, re
   res.json({ message: 'Password changed successfully', access_token: freshToken });
 });
 
-router.post('/logout', async (_req, res) => {
+router.post('/auth/send-verification-otp', requireAuth, async (req, res) => {
+  const user = req.user;
+  if (user.email_verified) {
+    res.json({ message: 'Email is already verified.', already_verified: true });
+    return;
+  }
+  if (!(await checkRateLimitWindow(`otp:send:${user.id}`, 5, 900))) {
+    res.status(429).json({ detail: 'Too many OTP requests. Please wait 15 minutes.' });
+    return;
+  }
+  const db = await getDb();
+  const otpInfo = await issueAndSendEmailOtp(db, user);
+  res.json({
+    message: otpInfo.sent
+      ? `Verification code sent to ${user.email}`
+      : 'Verification code generated. Check your email or contact support if delivery is delayed.',
+    ...(otpInfo.devOtp ? { dev_otp: otpInfo.devOtp } : {}),
+  });
+});
+
+router.post('/auth/verify-email-otp', requireAuth, async (req, res) => {
+  const user = req.user;
+  if (user.email_verified) {
+    const db = await getDb();
+    const taOfferingIds = await getTaOfferingIds(db, user);
+    res.json({ message: 'Email is already verified.', user: formatUserResponse(user, taOfferingIds) });
+    return;
+  }
+  if (!(await checkRateLimitWindow(`otp:verify:${user.id}`, 10, 900))) {
+    res.status(429).json({ detail: 'Too many verification attempts. Please wait 15 minutes.' });
+    return;
+  }
+  const otp = String(req.body?.otp || '').trim();
+  if (!/^\d{6}$/.test(otp)) {
+    res.status(400).json({ detail: 'Enter a valid 6-digit verification code.' });
+    return;
+  }
+
+  const db = await getDb();
+  const rowRes = await db.query(
+    'SELECT id, email_otp_hash, email_otp_expires_at FROM users WHERE id = $1 LIMIT 1',
+    [user.id]
+  );
+  const row = rowRes.rows[0];
+  if (!row?.email_otp_hash || !row?.email_otp_expires_at) {
+    res.status(400).json({ detail: 'No active verification code. Please request a new OTP.' });
+    return;
+  }
+  if (Date.now() > new Date(row.email_otp_expires_at).getTime()) {
+    res.status(400).json({ detail: 'Verification code has expired. Please request a new OTP.' });
+    return;
+  }
+
+  const expected = hashEmailOtp(user.id, otp);
+  const a = Buffer.from(String(row.email_otp_hash), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    res.status(400).json({ detail: 'Incorrect verification code.' });
+    return;
+  }
+
+  const updatedUser = await withTransaction(db, async (tx) => {
+    const upd = await tx.query(
+      `UPDATE users
+       SET email_verified = TRUE, email_otp_hash = NULL, email_otp_expires_at = NULL
+       WHERE id = $1
+       RETURNING ${USER_COLS}`,
+      [user.id]
+    );
+    const verifiedUser = upd.rows[0];
+    await reconcileVerifiedStudentEnrollments(tx, verifiedUser);
+    return verifiedUser;
+  });
+
+  invalidateCachePrefix('auth:');
+  const taOfferingIds = await getTaOfferingIds(db, updatedUser);
+  res.json({
+    message: 'Email verified successfully!',
+    user: formatUserResponse(updatedUser, taOfferingIds),
+  });
+});
+
+router.post('/logout', async (req, res) => {
+  try {
+    const user = await getAuthenticatedUser(req);
+    if (user) {
+      const db = await getDb();
+      await db.query(
+        'UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = $1',
+        [user.id]
+      );
+      invalidateCachePrefix('auth:');
+    }
+  } catch {
+    // Non-fatal logout cleanup
+  }
   res.clearCookie('auth_token', { path: '/' });
   res.json({ message: 'Signed out successfully' });
 });
@@ -629,25 +798,28 @@ router.post('/profile/id-card', requireAuth, uploadLimiter, userUpload.single('f
     res.status(400).json({ detail: 'ID card file is required' });
     return;
   }
-  if (!(await validateUploadedFileMagic(file.path, ['png', 'jpeg', 'webp', 'pdf']))) {
+  try {
+    if (!(await validateUploadedFileMagic(file.path, ['png', 'jpeg', 'webp', 'pdf']))) {
+      res.status(400).json({ detail: 'Uploaded file header does not match a valid image or PDF document' });
+      return;
+    }
+    const db = await getDb();
+    if (!idCardColsEnsured) {
+      await db.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS id_card_data BYTEA, ADD COLUMN IF NOT EXISTS id_card_mime TEXT`);
+      idCardColsEnsured = true;
+    }
+    const fileBuffer = await fs.promises.readFile(file.path);
+    const updated = await db.query(
+      `UPDATE users SET id_card_path = $1, id_card_data = $2, id_card_mime = $3, id_verified = FALSE, verified_by = NULL, verified_at = NULL WHERE id = $4 RETURNING ${USER_COLS}`,
+      [file.filename, fileBuffer, file.mimetype || 'application/octet-stream', user.id]
+    );
+    invalidateCachePrefix('admin:');
+    invalidateCachePrefix('auth:');
+    const taOfferingIds = await getTaOfferingIds(db, updated.rows[0]);
+    res.json(formatUserResponse(updated.rows[0], taOfferingIds));
+  } finally {
     fs.unlink(file.path, () => {});
-    res.status(400).json({ detail: 'Uploaded file header does not match a valid image or PDF document' });
-    return;
   }
-  const db = await getDb();
-  if (!idCardColsEnsured) {
-    await db.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS id_card_data BYTEA, ADD COLUMN IF NOT EXISTS id_card_mime TEXT`);
-    idCardColsEnsured = true;
-  }
-  const fileBuffer = await fs.promises.readFile(file.path);
-  const updated = await db.query(
-    `UPDATE users SET id_card_path = $1, id_card_data = $2, id_card_mime = $3, id_verified = FALSE, verified_by = NULL, verified_at = NULL WHERE id = $4 RETURNING ${USER_COLS}`,
-    [file.filename, fileBuffer, file.mimetype || 'application/octet-stream', user.id]
-  );
-  invalidateCachePrefix('admin:');
-  invalidateCachePrefix('auth:');
-  const taOfferingIds = await getTaOfferingIds(db, updated.rows[0]);
-  res.json(formatUserResponse(updated.rows[0], taOfferingIds));
 });
 
 export default router;

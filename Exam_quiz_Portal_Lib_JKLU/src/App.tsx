@@ -51,19 +51,7 @@ const SecretAdminGate: React.FC<{
   const { secretSlug } = useParams<{ secretSlug?: string }>();
   const { user } = useAuth();
   const candidate = String(queryId || secretSlug || '').trim();
-  const [status, setStatus] = useState<'checking' | 'valid' | 'invalid'>(() => {
-    if (!candidate || typeof window === 'undefined') return candidate ? 'checking' : 'invalid';
-    try {
-      const cached =
-        sessionStorage.getItem('admin_secret_slug') ||
-        localStorage.getItem('admin_secret_slug');
-      if (cached && cached === candidate) {
-        sessionStorage.setItem('admin_secret_slug', candidate);
-        return 'valid';
-      }
-    } catch {}
-    return 'checking';
-  });
+  const [status, setStatus] = useState<'checking' | 'valid' | 'invalid'>('checking');
 
   useEffect(() => {
     if (!candidate) {
@@ -71,16 +59,6 @@ const SecretAdminGate: React.FC<{
       return;
     }
     if (typeof window === 'undefined') return;
-    try {
-      const cached =
-        sessionStorage.getItem('admin_secret_slug') ||
-        localStorage.getItem('admin_secret_slug');
-      if (cached && cached === candidate) {
-        sessionStorage.setItem('admin_secret_slug', candidate);
-        setStatus('valid');
-        return;
-      }
-    } catch {}
 
     let active = true;
     setStatus('checking');
@@ -92,6 +70,10 @@ const SecretAdminGate: React.FC<{
           setStoredAdminSecretSlug(candidate);
           setStatus('valid');
         } else {
+          try {
+            sessionStorage.removeItem('admin_secret_slug');
+            localStorage.removeItem('admin_secret_slug');
+          } catch {}
           setStatus('invalid');
         }
       })
@@ -117,7 +99,12 @@ const SecretAdminGate: React.FC<{
     );
   }
 
-  if (user?.is_admin || user?.is_sub_admin) {
+  const normalizedRole = String(user?.admin_role || '').toLowerCase();
+  if (
+    user?.is_admin ||
+    user?.is_sub_admin ||
+    ['full_admin', 'sub_admin', 'paper_admin', 'coding_ta'].includes(normalizedRole)
+  ) {
     return (
       <AdminRoute>
         <AdminDashboard />
@@ -180,7 +167,10 @@ function AppContent() {
     };
   }, []);
 
-  if (loading || !maintenanceState.checked) {
+  const publicPaths = new Set(['/', '/home', '/past-papers', '/papers', '/faculty', '/login', '/register']);
+  const isPublicPath = publicPaths.has(location.pathname);
+
+  if (!isPublicPath && (loading || !maintenanceState.checked)) {
     return <LoadingFallback />;
   }
 
@@ -279,8 +269,9 @@ function AppContent() {
         <PageBackdrop pathname={location.pathname} isDark={false} />
       )}
       <div className="relative z-10">
-        <Suspense fallback={<LoadingFallback />}>
-          <Routes>
+        <ErrorBoundary>
+          <Suspense fallback={<LoadingFallback />}>
+            <Routes>
             {/* Landing page is unified at /home */}
             <Route
               path="/"
@@ -400,6 +391,7 @@ function AppContent() {
             />
           </Routes>
         </Suspense>
+        </ErrorBoundary>
       </div>
     </div>
   );

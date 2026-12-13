@@ -27,10 +27,10 @@ describe('similarityCheck utilities', () => {
 
     const report = computeAssignmentSimilarity(
       [
-        { id: 1, student_id: 101, student_name: 'Alice', submission_notes: sharedEssay },
-        { id: 2, student_id: 102, student_name: 'Bob', submission_notes: `${sharedEssay} Extra conclusion.` },
-        { id: 3, student_id: 103, student_name: 'Charlie', submission_notes: distinctEssay },
-        { id: 4, student_id: 104, student_name: 'Short', submission_notes: 'done' },
+        { id: 1, student_id: 101, student_name: 'Alice', student_roll_no: '2024BT001', submission_notes: sharedEssay },
+        { id: 2, student_id: 102, student_name: 'Bob', student_roll_no: '2024BT002', submission_notes: `${sharedEssay} Extra conclusion.` },
+        { id: 3, student_id: 103, student_name: 'Charlie', student_roll_no: '2024BT003', submission_notes: distinctEssay },
+        { id: 4, student_id: 104, student_name: 'Short', student_roll_no: '2024BT004', submission_notes: 'done' },
       ],
       40
     );
@@ -39,6 +39,7 @@ describe('similarityCheck utilities', () => {
     assert.equal(report.flagged_pairs.length, 1);
     const pair = report.flagged_pairs[0];
     assert.ok(pair.similarity_pct >= 70);
+    assert.ok(pair.student_a_roll_no && pair.student_b_roll_no);
     assert.ok(
       (pair.submission_a_id === 1 && pair.submission_b_id === 2) ||
         (pair.submission_a_id === 2 && pair.submission_b_id === 1)

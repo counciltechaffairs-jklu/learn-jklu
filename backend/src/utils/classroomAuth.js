@@ -7,12 +7,20 @@ import {
 
 export async function getStudentEnrollment(db, offeringId, user) {
   if (!user) return null;
-  const res = await db.query(
-    `SELECT * FROM course_enrollments
-     WHERE offering_id = $1 AND (student_id = $2 OR LOWER(student_email) = LOWER($3))
-     LIMIT 1`,
-    [offeringId, user.id, user.email]
-  );
+  const allowEmailMatch = Boolean(user.email_verified);
+  const res = allowEmailMatch
+    ? await db.query(
+        `SELECT * FROM course_enrollments
+         WHERE offering_id = $1 AND (student_id = $2 OR LOWER(student_email) = LOWER($3))
+         LIMIT 1`,
+        [offeringId, user.id, user.email]
+      )
+    : await db.query(
+        `SELECT * FROM course_enrollments
+         WHERE offering_id = $1 AND student_id = $2
+         LIMIT 1`,
+        [offeringId, user.id]
+      );
   return res.rowCount > 0 ? res.rows[0] : null;
 }
 
@@ -48,6 +56,7 @@ export async function getCourseStaffPermissions(db, offeringId, user) {
     return {
       is_admin: false,
       is_instructor: false,
+      is_coordinator: false,
       is_ta: false,
       can_manage_course: false,
       can_manage_all_sections: false,
@@ -60,6 +69,7 @@ export async function getCourseStaffPermissions(db, offeringId, user) {
     return {
       is_admin: true,
       is_instructor: true,
+      is_coordinator: true,
       is_ta: false,
       can_manage_course: true,
       can_manage_all_sections: true,
@@ -86,9 +96,12 @@ export async function getCourseStaffPermissions(db, offeringId, user) {
   ]);
   if (instRes.rowCount > 0) {
     const instSections = parseSectionsList(instRes.rows[0].assigned_sections, ['ALL']);
+    const isCoordinator =
+      instRes.rows[0].role_label === 'Course Coordinator' || isUnrestrictedSections(instSections);
     return {
       is_admin: false,
       is_instructor: true,
+      is_coordinator: isCoordinator,
       is_ta: false,
       can_manage_course: true,
       can_manage_all_sections: isUnrestrictedSections(instSections),
@@ -103,6 +116,7 @@ export async function getCourseStaffPermissions(db, offeringId, user) {
     return {
       is_admin: false,
       is_instructor: false,
+      is_coordinator: false,
       is_ta: true,
       can_manage_course: false,
       can_manage_all_sections: false,
@@ -114,6 +128,7 @@ export async function getCourseStaffPermissions(db, offeringId, user) {
   return {
     is_admin: false,
     is_instructor: false,
+    is_coordinator: false,
     is_ta: false,
     can_manage_course: false,
     can_manage_all_sections: false,

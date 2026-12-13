@@ -32,7 +32,9 @@ export interface CourseInstructor {
   name: string;
   email: string;
   designation?: string | null;
+  role_label?: string | null;
   sections?: string[];
+  assigned_sections?: string[];
   is_primary?: boolean;
   [key: string]: any;
 }
@@ -40,12 +42,19 @@ export interface CourseInstructor {
 export interface CourseTA {
   id: number;
   student_id?: number | null;
+  user_id?: number | null;
   student_email?: string | null;
   name: string;
   email: string;
+  public_name?: string | null;
+  public_email?: string | null;
+  public_phone?: string | null;
+  public_batch?: string | null;
+  lab_hours?: string | null;
   can_grade?: boolean;
   can_post_announcement?: boolean;
   sections?: string[];
+  assigned_sections?: string[];
   [key: string]: any;
 }
 
@@ -134,11 +143,14 @@ export interface Assignment {
   offering_id: number;
   title: string;
   description?: string | null;
+  topic_module?: string | null;
   assignment_type: 'ASSIGNMENT' | 'LAB' | 'QUIZ' | 'TCS_ION_QUIZ' | 'PROJECT' | 'MATERIAL' | string;
+  weight_category?: string | null;
   due_at?: string | null;
   max_marks?: number | null;
   allow_late?: boolean;
   late_penalty_per_day?: number | null;
+  late_penalty_pct_per_day?: number | null;
   grace_minutes?: number | null;
   is_group_assignment?: boolean;
   max_group_size?: number | null;
@@ -146,8 +158,11 @@ export interface Assignment {
   reeval_enabled?: boolean;
   target_sections?: string[];
   links_json?: Array<{ label?: string; title?: string; url: string }>;
+  resource_links?: Array<{ label?: string; title?: string; url: string }>;
   rubric_json?: RubricCriterion[] | null;
   tcs_ion_quiz_url?: string | null;
+  tcs_ion_launch_url?: string | null;
+  tcs_ion_exam_code?: string | null;
   google_calendar_url?: string | null;
   my_submission?: Submission | null;
   submissions?: Submission[];
@@ -159,10 +174,13 @@ export interface WorkspacePermissions {
   is_admin?: boolean;
   is_instructor?: boolean;
   is_ta?: boolean;
+  is_coordinator?: boolean;
   is_enrolled?: boolean;
   can_manage_course?: boolean;
+  can_announce?: boolean;
   can_post_announcement?: boolean;
   can_grade?: boolean;
+  my_attendance_pct?: number | null;
   assigned_sections?: string[];
   my_section?: string | null;
   [key: string]: any;
@@ -231,9 +249,19 @@ export interface OfficeHourSlot {
   slot_end?: string | null;
   location_or_link?: string | null;
   max_bookings?: number;
+  booked_count?: number;
+  is_booked_by_me?: boolean;
   booked_by_id?: number | null;
   booked_by_name?: string | null;
   topic?: string | null;
+  bookings?: Array<{
+    id?: number;
+    student_id: number;
+    student_name?: string;
+    student_email?: string;
+    topic?: string | null;
+    booked_at?: string;
+  }>;
   [key: string]: any;
 }
 
@@ -275,10 +303,12 @@ export interface AttendanceSession {
 }
 
 export interface QuizQuestion {
+  id?: string;
   prompt: string;
   options: string[];
   correct_index?: number;
   marks?: number;
+  explanation?: string | null;
 }
 
 export interface QuizItem {
@@ -289,9 +319,11 @@ export interface QuizItem {
   total_marks?: number;
   starts_at?: string | null;
   ends_at?: string | null;
+  is_published?: boolean;
   target_sections?: string[];
   questions?: QuizQuestion[];
   my_attempt?: any;
+  my_review?: any;
   [key: string]: any;
 }
 

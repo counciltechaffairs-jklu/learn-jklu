@@ -10,35 +10,63 @@ function base64UrlDecode(str) {
 }
 
 /**
- * Signs a compact stateless HMAC-SHA256 calendar feed token bound to a userId.
+ * Signs a compact stateless HMAC-SHA256 calendar feed token bound to userId, tokenVersion, and expiry.
  */
-export function signCalendarToken(userId) {
-  const payload = `v1.${Number(userId)}`;
+export function signCalendarToken(userId, tokenVersion = 1, ttlDays = 180) {
+  const expSec = Math.floor(Date.now() / 1000) + Math.max(1, Number(ttlDays || 180)) * 86400;
+  const tv = Math.max(1, Number(tokenVersion || 1));
+  const payload = `v2.${Number(userId)}.${tv}.${expSec}`;
   const sig = crypto.createHmac('sha256', JWT_SECRET).update(payload).digest();
   return `${base64UrlEncode(payload)}.${base64UrlEncode(sig)}`;
 }
 
 /**
- * Verifies a calendar feed token and returns the numeric userId or null.
+ * Verifies a calendar feed token and returns { userId, tokenVersion, expiresAt } or null.
  */
-export function verifyCalendarToken(token) {
+export function verifyCalendarTokenDetailed(token) {
   try {
     const parts = String(token || '').split('.');
     if (parts.length !== 2) return null;
     const payloadBuf = base64UrlDecode(parts[0]);
     const sigBuf = base64UrlDecode(parts[1]);
     const payload = payloadBuf.toString('utf8');
-    if (!payload.startsWith('v1.')) return null;
 
     const expected = crypto.createHmac('sha256', JWT_SECRET).update(payload).digest();
     if (sigBuf.length !== expected.length || !crypto.timingSafeEqual(sigBuf, expected)) {
       return null;
     }
-    const uid = Number(payload.slice(3));
-    return Number.isInteger(uid) && uid > 0 ? uid : null;
+
+    if (payload.startsWith('v1.')) {
+      const uid = Number(payload.slice(3));
+      return Number.isInteger(uid) && uid > 0
+        ? { userId: uid, tokenVersion: null, expiresAt: null }
+        : null;
+    }
+
+    if (payload.startsWith('v2.')) {
+      const segs = payload.split('.');
+      if (segs.length !== 4) return null;
+      const uid = Number(segs[1]);
+      const tv = Number(segs[2]);
+      const expSec = Number(segs[3]);
+      if (!Number.isInteger(uid) || uid <= 0) return null;
+      if (!Number.isInteger(tv) || tv <= 0) return null;
+      if (!Number.isFinite(expSec) || Math.floor(Date.now() / 1000) > expSec) return null;
+      return { userId: uid, tokenVersion: tv, expiresAt: expSec * 1000 };
+    }
+
+    return null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Verifies a calendar feed token and returns the numeric userId or null.
+ */
+export function verifyCalendarToken(token) {
+  const details = verifyCalendarTokenDetailed(token);
+  return details ? details.userId : null;
 }
 
 function toGoogleCalStamp(dateInput) {

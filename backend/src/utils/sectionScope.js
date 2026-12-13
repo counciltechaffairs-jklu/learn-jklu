@@ -143,9 +143,27 @@ export function resolvePostTargetsForStaff(perms, requestedTargets) {
  * - Shared ['ALL'] item: only the author (or Coordinator/Admin) can edit/delete; other co-professors view read-only.
  * - Section-specific item: only staff assigned to those section(s) can edit/delete.
  */
-export function canStaffMutateItem(perms, targetSections, authorId = null, currentUserId = null) {
+export function canStaffMutateItem(
+  perms,
+  targetSections,
+  authorId = null,
+  currentUserId = null,
+  requiredCapability = null
+) {
   if (!perms) return false;
-  if (perms.is_admin || isUnrestrictedSections(perms.assigned_sections)) {
+  if (!perms.is_admin && !perms.can_manage_course && !perms.can_announce && !perms.can_grade) {
+    return false;
+  }
+  if (requiredCapability === 'manage' && !perms.is_admin && !perms.can_manage_course) {
+    return false;
+  }
+  if (requiredCapability === 'announce' && !perms.is_admin && !perms.can_manage_course && !perms.can_announce) {
+    return false;
+  }
+  if (requiredCapability === 'grade' && !perms.is_admin && !perms.can_manage_course && !perms.can_grade) {
+    return false;
+  }
+  if (perms.is_admin || (perms.can_manage_course && isUnrestrictedSections(perms.assigned_sections))) {
     return true;
   }
   const targets = parseSectionsList(targetSections, ['ALL']);
@@ -157,7 +175,7 @@ export function canStaffMutateItem(perms, targetSections, authorId = null, curre
 
 export function canStaffModerateComments(perms, targetSections) {
   if (!perms) return false;
-  if (perms.is_admin || isUnrestrictedSections(perms.assigned_sections)) {
+  if (perms.is_admin || (perms.can_manage_course && isUnrestrictedSections(perms.assigned_sections))) {
     return true;
   }
   if (!perms.can_announce && !perms.can_manage_course) {
@@ -172,24 +190,25 @@ export function canStaffModerateComments(perms, targetSections) {
 
 /**
  * Checks whether staff can grade an assignment (optionally for a specific student's section).
- * - If assignment is shared to ['ALL']: ANY course professor or grading-enabled TA can grade it.
- * - If assignment is section-specific: ONLY staff assigned to those sections (and the student's section) can grade it.
+ * - Coordinator / Admin (['ALL']): can grade all students across all targets.
+ * - Section-scoped Co-Prof / TA: always restricted to students in their assigned_sections,
+ *   even when the assignment targets ['ALL'].
  */
 export function canStaffGradeTarget(perms, assignmentTargetSections, studentSection = null) {
   if (!perms?.can_grade) return false;
   if (perms.is_admin || isUnrestrictedSections(perms.assigned_sections)) {
     return true;
   }
+  if (studentSection !== null && studentSection !== undefined && String(studentSection).trim() !== '') {
+    if (!canStaffAccessSection(perms, studentSection)) {
+      return false;
+    }
+  }
   const targets = parseSectionsList(assignmentTargetSections, ['ALL']);
   if (targets.includes('ALL')) {
     return true;
   }
-  const targetAllowed = targets.every((sec) => canStaffAccessSection(perms, sec));
-  if (!targetAllowed) return false;
-  if (studentSection !== null && studentSection !== undefined && String(studentSection).trim() !== '') {
-    return canStaffAccessSection(perms, studentSection);
-  }
-  return true;
+  return targets.every((sec) => canStaffAccessSection(perms, sec));
 }
 
 export function canStudentViewTargets(studentSection, targetSections) {

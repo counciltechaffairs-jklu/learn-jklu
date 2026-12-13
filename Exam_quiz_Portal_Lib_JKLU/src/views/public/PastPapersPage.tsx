@@ -23,6 +23,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import GlobalNavbar from '@/components/layout/GlobalNavbar';
+import CinematicPageBanner from '@/components/layout/CinematicPageBanner';
 import Footer from '@/components/layout/Footer';
 import PaperCard from '@/components/papers/PaperCard';
 import FilePreviewModal from '@/components/papers/FilePreviewModal';
@@ -383,86 +384,59 @@ const PastPapersPage: React.FC = () => {
   return (
     <div className="relative min-h-screen flex flex-col bg-transparent text-[#0A0A0C] dark:text-[#F5F4F0] overflow-x-hidden">
 
-      {/* Unified Global Navigation Bar */}
+      {/* Unified Global Navigation Bar (Transparent Zero-Blur over Cinematic Banner) */}
       <GlobalNavbar />
+
+      {/* Compact 2D Anime LRC Library Ambient Banner */}
+      <CinematicPageBanner
+        videoSrc="/hero/jklu-papers-banner.mp4"
+        posterSrc="/hero/jklu-papers-banner-poster.jpg"
+        objectPosition="center 72%"
+        ariaLabel="Inside JKLU Learning Resource Centre library with exam papers on wooden study desks"
+        title="Past Question Papers"
+        subtitle={
+          <span className="font-mono-tabular">
+            {totalInCatalog > 0 ? totalInCatalog.toLocaleString() : '—'} verified papers ·{' '}
+            {courses.length > 0 ? courses.length.toLocaleString() : '—'} courses · 2012–2026
+          </span>
+        }
+        actions={
+          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-[10px] bg-black/45 text-[#FAF8F4] border border-white/20 text-xs font-mono-tabular">
+            <span>Try DSA, OS, DBMS, RL</span>
+            <kbd className="hidden sm:inline-block px-2 py-0.5 rounded bg-white/15 border border-white/20 text-white text-xs">
+              ⌘K
+            </kbd>
+          </div>
+        }
+      />
 
       {/* Main Content */}
       <main className="relative z-10 flex-1 max-w-[1680px] w-full mx-auto px-4 sm:px-6 lg:px-10 py-6 sm:py-8 space-y-6">
-        {/* Unified Smart Search & Multi-Faceted Filter Console */}
-        <section className="relative overflow-hidden rounded-2xl p-6 sm:p-8 space-y-6 bg-white/95 border border-[#DDD8CE] shadow-[0_6px_28px_rgba(10,10,12,0.05)]">
-          {/* Dark-Shaded Archive Artwork Backdrop with Halo Glow (right edge) */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none select-none hidden sm:block absolute inset-y-0 right-0 w-72 md:w-96 overflow-hidden"
-            style={{
-              maskImage: 'linear-gradient(to left, black 50%, transparent 100%)',
-              WebkitMaskImage: 'linear-gradient(to left, black 50%, transparent 100%)',
-            }}
-          >
-            <div className="absolute inset-0 bg-[#12121A]" />
-            <img
-              src="/illustrations/archive-abstract.jpg"
-              alt=""
-              className="w-full h-full object-cover opacity-85"
-            />
-            <div
-              className="absolute inset-0"
-              style={{
-                background:
-                  'radial-gradient(circle at 78% 30%, rgba(224,79,51,0.34), transparent 55%), radial-gradient(circle at 58% 78%, rgba(137,106,189,0.44), transparent 58%), linear-gradient(90deg, rgba(255,255,255,0.96) 0%, rgba(18,18,26,0.55) 45%, rgba(18,18,26,0.32) 100%)',
-              }}
-            />
-          </div>
-          <div className="relative z-10 space-y-6">
-          <DimensionalTitleBlock
-            dwgNo="JKLU-ARC-01"
-            scope="VERIFIED EXAM ARCHIVE"
-            cells={[
-              { label: 'CATALOG', value: totalInCatalog > 0 ? `${totalInCatalog.toLocaleString()} PAPERS` : 'SYNCING' },
-              { label: 'SPAN', value: '2012–2026' },
-            ]}
-          />
-          {/* Header Row */}
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-mono-tabular text-xs uppercase tracking-wider text-[#E04F33] font-semibold">
-                  JKLU VERIFIED ARCHIVE · {totalInCatalog > 0 ? totalInCatalog.toLocaleString() : '—'} PAPERS ·{' '}
-                  {courses.length > 0 ? courses.length.toLocaleString() : '—'} COURSES
-                </span>
-              </div>
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mt-1 text-[#0A0A0C]">
-                Past Question Papers
-              </h1>
-            </div>
+        {/* Focused Search & Multi-Faceted Filter Console */}
+        <section className="relative overflow-hidden rounded-[16px] p-5 sm:p-6 bg-white border border-[#E5E2DC]">
+          <div className="relative z-10 space-y-4">
 
-            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#12121A]/90 text-[#F5F4F0] border border-white/15 shadow-[0_0_20px_rgba(137,106,189,0.35)] text-xs sm:text-sm font-mono-tabular">
-              <span>Try DSA, OS, DBMS, RL</span>
-              <kbd className="hidden sm:inline-block px-2 py-0.5 rounded bg-white/15 border border-white/20 text-white text-xs">
-                ⌘K
-              </kbd>
-            </div>
-          </div>
-
-          {/* Tier 1: Search Input + Collapsible Filters Trigger */}
-          <div className="flex flex-col sm:flex-row gap-3">
+          {/* Tier 1: Focused Search Input + Filters Drawer Trigger */}
+          <div className="flex flex-col sm:flex-row gap-2.5">
             <div className="relative flex-1">
-              <Search className="w-5 h-5 text-[#896ABD] dark:text-[#A855F7] absolute left-4 top-1/2 -translate-y-1/2" />
+              <Search className="w-4 h-4 text-[#6E6C66] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 ref={searchInputRef}
                 type="text"
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="Search course code, subject name, or short-form (e.g. DSA)..."
-                className="w-full pl-12 pr-10 py-3.5 rounded-xl border border-[#E5E2DC] dark:border-white/15 bg-[#FAF9F6] dark:bg-[#0B0B0F] text-base focus:outline-none focus:border-[#896ABD] dark:focus:border-[#A855F7] transition-[border-color]"
+                placeholder="Search course code (CS1135), subject name, or short-form (DSA)..."
+                className="w-full h-12 pl-11 pr-10 rounded-[12px] border border-[#E2DED5] bg-[#FAF9F6] text-[15px] text-[#0F0F10] placeholder:text-[#6E6C66] focus:outline-none focus:bg-white focus:border-[#0F0F10] transition-colors"
               />
               {searchInput && (
                 <button
+                  type="button"
+                  aria-label="Clear search"
                   onClick={() => {
                     setSearchInput('');
                     setDebouncedQuery('');
                   }}
-                  className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#5C5B57] hover:text-[#0A0A0C] dark:hover:text-white"
+                  className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#5C5B57] hover:text-[#0F0F10]"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -471,46 +445,17 @@ const PastPapersPage: React.FC = () => {
 
             <button
               type="button"
-              onClick={async () => {
-                if (surpriseLoading) return;
-                setSurpriseLoading(true);
-                try {
-                  let pool = papers;
-                  if (pool.length === 0) {
-                    const res = await API.getPublicPapersPaginated(1, 24, { sort: 'newest' });
-                    pool = Array.isArray(res.data?.items) ? res.data.items : [];
-                  }
-                  if (pool.length > 0) {
-                    const picked = pool[Math.floor(Math.random() * pool.length)];
-                    handlePreview(picked);
-                  }
-                } catch {
-                  // Ignore transient errors
-                } finally {
-                  setSurpriseLoading(false);
-                }
-              }}
-              disabled={surpriseLoading}
-              title="Open a random past paper from the archive"
-              className="px-4 py-3.5 rounded-xl border border-[#E5E2DC] dark:border-white/15 bg-[#FAF9F6] dark:bg-[#0B0B0F] text-sm font-medium text-[#5C5B57] dark:text-[#C4C3BE] hover:border-[#E04F33] hover:text-[#E04F33] dark:hover:text-[#FF785A] inline-flex items-center justify-center gap-2 shrink-0 transition-[border-color] disabled:opacity-50"
-            >
-              <Shuffle className="w-4 h-4 text-[#E04F33]" />
-              <span>{surpriseLoading ? 'Picking...' : 'Surprise Me'}</span>
-            </button>
-
-            <button
-              type="button"
               onClick={() => setShowAdvancedFilters((v) => !v)}
-              className={`px-4 py-3.5 rounded-xl border text-sm font-medium inline-flex items-center justify-center gap-2 shrink-0 transition-[border-color] ${
+              className={`h-12 px-4 rounded-[12px] border text-sm font-medium inline-flex items-center justify-center gap-2 shrink-0 transition-colors active:scale-[0.98] ${
                 showAdvancedFilters || advancedFilterCount > 0
-                  ? 'border-[#896ABD] bg-[#896ABD]/10 text-[#0A0A0C] dark:text-[#F5F4F0]'
-                  : 'border-[#E5E2DC] dark:border-white/15 bg-[#FAF9F6]/80 dark:bg-[#0A0A0C]/80 text-[#5C5B57] dark:text-[#C4C3BE] hover:border-[#0A0A0C] dark:hover:border-[#F5F4F0]'
+                  ? 'border-[#0F0F10] bg-[#0F0F10] text-[#FAF8F4]'
+                  : 'border-[#E2DED5] bg-[#FAF9F6] text-[#0F0F10] hover:border-[#0F0F10]'
               }`}
             >
-              <SlidersHorizontal className="w-3.5 h-3.5 text-[#896ABD]" />
-              <span>More Filters</span>
+              <SlidersHorizontal className="w-4 h-4" />
+              <span>Filters</span>
               {advancedFilterCount > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full bg-[#E04F33] text-white text-[10px] leading-none">
+                <span className="px-1.5 py-0.5 rounded-full bg-[#E04F33] text-white text-[11px] font-mono-tabular leading-none">
                   {advancedFilterCount}
                 </span>
               )}
@@ -522,17 +467,16 @@ const PastPapersPage: React.FC = () => {
             </button>
           </div>
 
-          {/* Smart Acronym Expansion Feedback Banner */}
+          {/* Deterministic Acronym Expansion Notice (No Sparkles Slop) */}
           {matchedAcronyms.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 px-3.5 py-2.5 rounded-xl bg-[#896ABD]/15 border border-[#896ABD]/30 text-xs">
-              <span className="inline-flex items-center gap-1 font-mono-tabular font-semibold text-[#896ABD] dark:text-[#C084FC]">
-                <Sparkles className="w-3.5 h-3.5" />
-                Smart Acronym Connected:
+            <div className="flex flex-wrap items-center gap-2 px-3.5 py-2 rounded-[10px] bg-[#FAF9F6] border border-[#E5E2DC] text-xs">
+              <span className="font-mono-tabular font-medium text-[#5C5B57]">
+                Expanded:
               </span>
               {matchedAcronyms.map((item) => (
                 <span
                   key={item.acronym}
-                  className="font-mono-tabular text-[#0A0A0C] dark:text-[#F5F4F0]"
+                  className="font-mono-tabular text-[#0F0F10]"
                 >
                   <strong>{item.acronym}</strong> → {item.expansions.join(', ')}
                 </span>
@@ -602,32 +546,23 @@ const PastPapersPage: React.FC = () => {
                 )}
               </div>
 
-              {/* Exam Type Pills with Pictograms, Morphing Highlight & Proportional Volume Bars */}
-              <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/95 border border-[#DDD8CE] shadow-sm">
-                <span className="text-[11px] font-mono-tabular uppercase text-[#353430] font-semibold mr-1">
-                  Exam Type:
+              {/* Exam Type Pills with Morphing Highlight */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-mono-tabular text-[#5C5B57] mr-1">
+                  Exam:
                 </span>
                 {(['ALL', 'ENDTERM', 'MIDTERM', 'QUIZ'] as const).map((t) => {
                   const isActive = selectedType === t;
-                  const typeTotal =
-                    t === 'ALL'
-                      ? archiveStats?.total || totalInCatalog
-                      : Number(archiveStats?.typeTotals?.[t] || 0);
-                  const denom = Number(archiveStats?.total || totalInCatalog || 0);
-                  const volPct =
-                    t !== 'ALL' && denom > 0 && typeTotal > 0
-                      ? Math.max(8, Math.round((typeTotal / denom) * 100))
-                      : 0;
                   return (
                     <button
                       key={t}
                       type="button"
                       aria-pressed={isActive}
                       onClick={() => setSelectedType(t)}
-                      className={`relative overflow-hidden px-3 py-1.5 rounded-lg text-xs font-mono-tabular font-medium transition-[border-color] border ${
+                      className={`relative overflow-hidden px-3 py-1.5 rounded-[8px] text-xs font-mono-tabular font-medium transition-colors border ${
                         isActive
                           ? 'text-white border-[#E04F33]'
-                          : 'bg-white border-[#DDD8CE] text-[#0A0A0C] hover:border-[#E04F33]'
+                          : 'bg-[#FAF9F6] border-[#E5E2DC] text-[#0F0F10] hover:border-[#0F0F10]'
                       }`}
                     >
                       {isActive && (
@@ -642,26 +577,14 @@ const PastPapersPage: React.FC = () => {
                           aria-hidden="true"
                         />
                       )}
-                      {volPct > 0 && (
-                        <span
-                          className="absolute bottom-0 left-0 h-[2px] bg-[#896ABD]/85 dark:bg-[#A855F7] pointer-events-none"
-                          style={{ width: `${volPct}%` }}
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="relative z-10 inline-flex items-center gap-1.5">
-                        {t !== 'ALL' && (
-                          <ExamTypePictogram type={t} className="w-3.5 h-3.5 shrink-0" />
-                        )}
-                        <span>
-                          {t === 'ALL'
-                            ? 'All Exams'
-                            : t === 'ENDTERM'
-                              ? 'End-Term'
-                              : t === 'MIDTERM'
-                                ? 'Mid-Term'
-                                : 'Quiz'}
-                        </span>
+                      <span className="relative z-10">
+                        {t === 'ALL'
+                          ? 'All'
+                          : t === 'ENDTERM'
+                            ? 'End-Term'
+                            : t === 'MIDTERM'
+                              ? 'Mid-Term'
+                              : 'Quiz'}
                       </span>
                     </button>
                   );
@@ -877,19 +800,16 @@ const PastPapersPage: React.FC = () => {
         })()}
 
         {/* Results Status Bar with Active Tier-2 Chips */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-5 py-3.5 rounded-xl bg-white/95 dark:bg-[#13131A]/95 border border-[#E5E2DC] dark:border-white/10">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-5 py-3 rounded-[12px] bg-white border border-[#E5E2DC]">
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="inline-flex items-center gap-2 text-sm text-[#5C5B57] dark:text-[#C4C3BE] mr-1">
-              <SlidersHorizontal className="w-4 h-4 text-[#896ABD] dark:text-[#A855F7]" />
-              <span>
-                Showing{' '}
-                <strong className="text-[#0A0A0C] dark:text-[#F5F4F0]">
-                  {papers.length > 0 ? (currentPage - 1) * PAGE_SIZE + 1 : 0}–
-                  {Math.min(currentPage * PAGE_SIZE, totalPapers)}
-                </strong>{' '}
-                of <strong className="text-[#0A0A0C] dark:text-[#F5F4F0]">{totalPapers}</strong>{' '}
-                matching papers (Page {currentPage} of {totalPages})
-              </span>
+            <span className="text-sm text-[#5C5B57] mr-1">
+              Showing{' '}
+              <strong className="font-mono-tabular text-[#0F0F10]">
+                {papers.length > 0 ? (currentPage - 1) * PAGE_SIZE + 1 : 0}–
+                {Math.min(currentPage * PAGE_SIZE, totalPapers)}
+              </strong>{' '}
+              of <strong className="font-mono-tabular text-[#0F0F10]">{totalPapers}</strong>{' '}
+              papers
             </span>
 
             {selectedSemester !== 'ALL' && (
@@ -983,12 +903,8 @@ const PastPapersPage: React.FC = () => {
                   <div className="h-6 w-4/5 bg-[#E5E2DC] dark:bg-[#232329] rounded-lg" />
                   <div className="h-4 w-3/5 bg-[#E5E2DC] dark:bg-[#232329] rounded-lg" />
                 </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <div className="h-12 bg-[#E5E2DC] dark:bg-[#232329] rounded-xl" />
-                  <div className="h-12 bg-[#E5E2DC] dark:bg-[#232329] rounded-xl" />
-                  <div className="h-12 bg-[#E5E2DC] dark:bg-[#232329] rounded-xl" />
-                </div>
-                <div className="h-10 w-full bg-[#E5E2DC] dark:bg-[#232329] rounded-xl mt-4" />
+                <div className="h-4 w-2/3 bg-[#E5E2DC] rounded" />
+                <div className="h-10 w-full bg-[#E5E2DC] rounded-[10px] mt-4" />
               </div>
             ))}
           </div>

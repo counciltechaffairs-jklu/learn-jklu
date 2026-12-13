@@ -205,6 +205,21 @@ export const ExcelMarksSheet: React.FC<ExcelMarksSheetProps> = ({
     });
   }, [roster, searchQuery, selectedSection]);
 
+  const PAGE_SIZE = 50;
+  const [page, setPage] = useState(1);
+  const [showAllRows, setShowAllRows] = useState(false);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [searchQuery, selectedSection]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredRoster.length / PAGE_SIZE));
+  const pagedRoster = useMemo(() => {
+    if (showAllRows || filteredRoster.length <= PAGE_SIZE) return filteredRoster;
+    const start = (Math.min(page, totalPages) - 1) * PAGE_SIZE;
+    return filteredRoster.slice(start, start + PAGE_SIZE);
+  }, [filteredRoster, page, totalPages, showAllRows]);
+
   const getCellDisplayValue = (email: string, assignmentId: number) => {
     const key = makeCellKey(email, assignmentId);
     if (Object.prototype.hasOwnProperty.call(dirtyMarks, key)) {
@@ -706,10 +721,10 @@ export const ExcelMarksSheet: React.FC<ExcelMarksSheetProps> = ({
           <table className="w-full text-left text-xs border-collapse min-w-[780px]">
             <thead>
               <tr className="bg-[#FAF9F6] border-b border-[#DDD8CE] font-mono-tabular text-[11px] uppercase text-[#44433E]">
-                <th className="py-2.5 px-3 sticky left-0 z-20 bg-[#FAF9F6] border-r border-[#E5E2DC] w-[125px]">
+                <th className="py-2.5 px-3 sm:sticky sm:left-0 z-20 bg-[#FAF9F6] border-r border-[#E5E2DC] w-[125px]">
                   Roll No
                 </th>
-                <th className="py-2.5 px-3 sticky left-[125px] z-20 bg-[#FAF9F6] border-r border-[#E5E2DC] min-w-[180px]">
+                <th className="py-2.5 px-3 sm:sticky sm:left-[125px] z-20 bg-[#FAF9F6] border-r border-[#E5E2DC] min-w-[180px]">
                   Student
                 </th>
                 <th className="py-2.5 px-3 min-w-[190px] border-r border-[#E5E2DC]">
@@ -747,7 +762,7 @@ export const ExcelMarksSheet: React.FC<ExcelMarksSheetProps> = ({
               </tr>
             </thead>
             <tbody>
-              {filteredRoster.map((stu, rIdx) => {
+              {pagedRoster.map((stu, rIdx) => {
                 const email = String(stu.student_email || '').trim().toLowerCase();
                 let rowSum = 0;
                 for (const asgn of visibleAssignments) {
@@ -766,10 +781,10 @@ export const ExcelMarksSheet: React.FC<ExcelMarksSheetProps> = ({
                     key={stu.id || email}
                     className="border-b border-[#EFECE6] last:border-b-0 hover:bg-[#FAF9F6]/60"
                   >
-                    <td className="py-2 px-3 font-mono-tabular font-semibold text-[#0A0A0C] sticky left-0 z-10 bg-white border-r border-[#EFECE6]">
+                    <td className="py-2 px-3 font-mono-tabular font-semibold text-[#0A0A0C] sm:sticky sm:left-0 z-10 bg-white border-r border-[#EFECE6]">
                       {stu.roll_no || '—'}
                     </td>
-                    <td className="py-2 px-3 sticky left-[125px] z-10 bg-white border-r border-[#EFECE6]">
+                    <td className="py-2 px-3 sm:sticky sm:left-[125px] z-10 bg-white border-r border-[#EFECE6]">
                       <div className="font-medium text-[#0A0A0C] truncate max-w-[180px]">
                         {stu.student_name || email.split('@')[0]}
                       </div>
@@ -889,6 +904,47 @@ export const ExcelMarksSheet: React.FC<ExcelMarksSheetProps> = ({
               })}
             </tbody>
           </table>
+          {filteredRoster.length > PAGE_SIZE && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-t border-[#E5E2DC] bg-[#FAF9F6] text-[11px] font-mono-tabular">
+              <span className="text-[#5C5B57]">
+                {showAllRows
+                  ? `Showing all ${filteredRoster.length} students`
+                  : `Showing ${(Math.min(page, totalPages) - 1) * PAGE_SIZE + 1}–${Math.min(Math.min(page, totalPages) * PAGE_SIZE, filteredRoster.length)} of ${filteredRoster.length} students`}
+              </span>
+              <div className="flex items-center gap-2">
+                {!showAllRows && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={page <= 1}
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      className="px-2.5 py-1 rounded border border-[#DDD8CE] bg-white disabled:opacity-40"
+                    >
+                      Prev
+                    </button>
+                    <span>
+                      {Math.min(page, totalPages)} / {totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={page >= totalPages}
+                      onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                      className="px-2.5 py-1 rounded border border-[#DDD8CE] bg-white disabled:opacity-40"
+                    >
+                      Next
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowAllRows((v) => !v)}
+                  className="px-2.5 py-1 rounded border border-[#DDD8CE] bg-white text-[#5B3B96] font-semibold"
+                >
+                  {showAllRows ? 'Paginate (50)' : 'Show All'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </section>

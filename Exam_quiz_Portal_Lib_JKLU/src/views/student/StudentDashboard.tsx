@@ -42,13 +42,15 @@ interface Paper {
 }
 
 const StudentDashboard: React.FC = () => {
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const navigate = useNavigate();
   const [courses, setCourses] = useState<Course[]>([]);
   const [papers, setPapers] = useState<Paper[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [showVerifyPopup, setShowVerifyPopup] = useState(false);
+  const [emailOtp, setEmailOtp] = useState('');
+  const [otpBusy, setOtpBusy] = useState(false);
   const [classroomOverview, setClassroomOverview] = useState<any | null>(null);
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' as 'success' | 'error' | 'info' });
 
@@ -293,6 +295,79 @@ const StudentDashboard: React.FC = () => {
       <GlobalNavbar />
 
       <main className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-5 sm:py-8 space-y-5">
+        {/* Email Verification OTP Banner (only shown if email_verified === false) */}
+        {user && (user as any).email_verified === false && (
+          <div className="rounded-2xl p-4 bg-amber-50/95 dark:bg-amber-950/30 border border-amber-300/70 dark:border-amber-700/50 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div>
+                <p className="text-sm font-semibold text-amber-950 dark:text-amber-100">
+                  Verify Your @jklu.edu.in Email to Activate Classroom Enrollments
+                </p>
+                <p className="text-xs text-amber-800/90 dark:text-amber-200/80">
+                  Enter the 6-digit OTP sent to {user.email} or request a new code.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={otpBusy}
+                onClick={async () => {
+                  setOtpBusy(true);
+                  try {
+                    const res = await API.sendEmailVerificationOtp();
+                    showToast(
+                      res?.dev_otp ? `${res.message} (Dev OTP: ${res.dev_otp})` : res?.message || 'OTP sent',
+                      'info'
+                    );
+                  } catch (err: any) {
+                    showToast(err?.response?.data?.detail || 'Could not send OTP', 'error');
+                  } finally {
+                    setOtpBusy(false);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-xl border border-amber-400 bg-white dark:bg-[#111117] text-xs font-semibold hover:bg-amber-100/50 disabled:opacity-50"
+              >
+                Send OTP
+              </button>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={emailOtp}
+                onChange={(e) => setEmailOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="6-digit OTP"
+                className="w-28 px-3 py-1.5 rounded-xl border border-amber-300 bg-white dark:bg-[#111117] text-xs font-mono-tabular"
+              />
+              <button
+                type="button"
+                disabled={otpBusy || emailOtp.length !== 6}
+                onClick={async () => {
+                  setOtpBusy(true);
+                  try {
+                    const res = await API.verifyEmailOtp(emailOtp);
+                    setEmailOtp('');
+                    showToast(res?.message || 'Email verified!', 'success');
+                    await refreshUser();
+                    const ov = await classroomApi.getStudentOverview().catch(() => null);
+                    if (ov) setClassroomOverview(ov);
+                  } catch (err: any) {
+                    showToast(err?.response?.data?.detail || 'Invalid OTP', 'error');
+                  } finally {
+                    setOtpBusy(false);
+                  }
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-[#0A0A0C] text-white text-xs font-semibold hover:bg-[#E04F33] disabled:opacity-50"
+              >
+                Verify Email
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Verification Status Bar */}
         <div className="rounded-2xl p-4 bg-white/90 dark:bg-[#111117]/90 backdrop-blur-md border border-[#E5E2DC] dark:border-[#232329] shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -305,7 +380,7 @@ const StudentDashboard: React.FC = () => {
               </p>
               <p className="text-xs text-[#5C5B57] dark:text-[#94938E]">
                 {isVerified
-                  ? 'You can upload past question papers (PDF up to 500 KB).'
+                  ? 'You can upload past question papers (PDF up to 4 MB cloud / 10 MB local).'
                   : 'Complete your Roll Number, Student ID, and ID Card upload in Profile.'}
               </p>
             </div>
@@ -349,6 +424,60 @@ const StudentDashboard: React.FC = () => {
                 </button>
               </div>
             </div>
+            {(classroomOverview.courses || []).length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {classroomOverview.courses.map((c: any) => {
+                  const lowAtt = c.attendance_pct !== null && c.attendance_pct !== undefined && c.attendance_pct < 75;
+                  return (
+                    <button
+                      key={`dash-c-${c.offering_id}`}
+                      type="button"
+                      onClick={() => navigate(`/classroom/${c.offering_id}`)}
+                      className="p-2.5 rounded-xl bg-[#FAF9F6] border border-[#E5E2DC] hover:border-[#896ABD] flex items-center justify-between gap-2 text-left"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[#0A0A0C] truncate">
+                          {c.course_code} · {c.course_name}
+                        </div>
+                        <div className="font-mono-tabular text-[10px] text-[#5C5B57]">
+                          {c.section || 'Sec A'}
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded font-mono-tabular text-[10px] font-semibold shrink-0 ${
+                          lowAtt
+                            ? 'bg-rose-500/15 text-rose-700'
+                            : c.attendance_pct !== null && c.attendance_pct !== undefined
+                              ? 'bg-emerald-500/15 text-emerald-700'
+                              : 'bg-black/[0.05] text-[#5C5B57]'
+                        }`}
+                      >
+                        {c.attendance_pct !== null && c.attendance_pct !== undefined
+                          ? `${c.attendance_pct}%${lowAtt ? ' (<75%!)' : ''}`
+                          : 'Attendance —'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {(classroomOverview.recent_grades || []).length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-mono-tabular text-[10px] uppercase tracking-wider text-[#5C5B57] font-semibold mr-1">
+                  Published Marks:
+                </span>
+                {classroomOverview.recent_grades.slice(0, 4).map((g: any, idx: number) => (
+                  <button
+                    key={`dash-g-${idx}`}
+                    type="button"
+                    onClick={() => navigate(`/classroom/${g.offering_id}?tab=tcs_gradebook`)}
+                    className="px-2 py-0.5 rounded-lg bg-[#FAF9F6] border border-[#DDD8CE] hover:border-[#896ABD] font-mono-tabular text-[11px]"
+                  >
+                    <strong>{g.course_code}</strong>: {g.marks_obtained}/{g.max_marks}
+                  </button>
+                ))}
+              </div>
+            )}
             {(classroomOverview.upcoming_deadlines || []).length > 0 && (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                 {classroomOverview.upcoming_deadlines.slice(0, 3).map((d: any) => (
@@ -362,7 +491,7 @@ const StudentDashboard: React.FC = () => {
                       </div>
                       <button
                         type="button"
-                        onClick={() => navigate(`/classroom?offeringId=${d.offering_id}`)}
+                        onClick={() => navigate(`/classroom/${d.offering_id}?tab=classwork`)}
                         className="font-semibold text-[#0A0A0C] hover:text-[#E04F33] truncate block text-left"
                       >
                         {d.title}
@@ -403,7 +532,7 @@ const StudentDashboard: React.FC = () => {
               <div>
                 <h2 className="text-lg font-bold tracking-tight">Upload Paper</h2>
                 <p className="text-xs font-mono-tabular text-[#5C5B57] dark:text-[#94938E]">
-                  PDF · MAX 500 KB · 1 PAPER / DAY
+                  PDF · MAX 4 MB CLOUD / 10 MB LOCAL · 1 PAPER / DAY
                 </p>
               </div>
             </div>

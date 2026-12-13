@@ -63,7 +63,7 @@ export interface ClassroomPeopleTabProps {
   loadOfferingsList: (silent?: boolean) => Promise<void>;
   handleSelectOffering: (id: number, initialTab?: 'stream' | 'classwork') => void;
   handleAddCoProfessor: (e: React.FormEvent) => Promise<void> | void;
-  handleUpdateInstructorSection: (professorId: number, sectionVal: string) => Promise<void> | void;
+  handleUpdateInstructorSection: (professorId: number, sectionVal: string | string[]) => Promise<void> | void;
   handleRemoveInstructor: (professorId: number, name: string) => Promise<void> | void;
   handleAddCourseTA: (e: React.FormEvent) => Promise<void> | void;
   handleToggleTaPerm: (ta: any, field: 'can_grade' | 'can_announce') => Promise<void> | void;
@@ -145,19 +145,49 @@ export const ClassroomPeopleTab: React.FC<ClassroomPeopleTabProps> = ({
                           placeholder="Role (e.g. Co-Instructor)"
                           className="px-3 py-1.5 rounded-lg border border-[#E5E2DC] dark:border-white/15 bg-[#FAF9F6] dark:bg-[#0A0A0C]/80 focus:outline-none focus:border-[#896ABD] w-40"
                         />
-                        <select
-                          value={coProfSection}
-                          onChange={(e) => setCoProfSection(e.target.value)}
-                          aria-label="Co-Professor Section Scope"
-                          className="px-2.5 py-1.5 rounded-lg border border-[#E5E2DC] dark:border-white/15 bg-[#FAF9F6] dark:bg-[#0A0A0C]/80 focus:outline-none focus:border-[#896ABD] font-mono-tabular"
-                        >
-                          <option value="ALL">All Sections</option>
-                          {offeringSectionsList.map((sec) => (
-                            <option key={`coprof-sec-${sec}`} value={sec}>
-                              {sec}
-                            </option>
-                          ))}
-                        </select>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setCoProfSection('ALL')}
+                            className={`px-2 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border ${
+                              coProfSection === 'ALL'
+                                ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
+                                : 'bg-[#FAF9F6] text-[#353430] border-[#DDD8CE]'
+                            }`}
+                          >
+                            All
+                          </button>
+                          {offeringSectionsList.map((sec) => {
+                            const selectedList =
+                              coProfSection === 'ALL'
+                                ? []
+                                : coProfSection.split(',').map((s) => s.trim()).filter(Boolean);
+                            const active = selectedList.some(
+                              (s) => s.toLowerCase() === sec.toLowerCase()
+                            );
+                            return (
+                              <button
+                                key={`coprof-sec-${sec}`}
+                                type="button"
+                                onClick={() => {
+                                  const next = active
+                                    ? selectedList.filter(
+                                        (s) => s.toLowerCase() !== sec.toLowerCase()
+                                      )
+                                    : [...selectedList, sec];
+                                  setCoProfSection(next.length > 0 ? next.join(', ') : 'ALL');
+                                }}
+                                className={`px-2 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border ${
+                                  active
+                                    ? 'bg-[#E04F33] text-white border-[#E04F33]'
+                                    : 'bg-[#FAF9F6] text-[#353430] border-[#DDD8CE]'
+                                }`}
+                              >
+                                {sec}
+                              </button>
+                            );
+                          })}
+                        </div>
                         <button
                           type="submit"
                           className="px-3 py-1.5 rounded-lg bg-[#0A0A0C] dark:bg-[#F5F4F0] text-[#FAF9F6] dark:text-[#0A0A0C] font-semibold inline-flex items-center gap-1"
@@ -210,29 +240,53 @@ export const ClassroomPeopleTab: React.FC<ClassroomPeopleTabProps> = ({
                                 perms.can_manage_all_sections ||
                                 Number(inst.professor_id) === Number(user?.id);
                               if (canEditScope) {
-                                const selectVal = isAll ? 'ALL' : secs[0];
                                 const selectOptions = Array.from(
                                   new Set([...offeringSectionsList, ...(isAll ? [] : secs)])
                                 );
                                 return (
-                                  <select
-                                    value={selectVal}
-                                    onChange={(e) =>
-                                      handleUpdateInstructorSection(
-                                        inst.professor_id,
-                                        e.target.value
-                                      )
-                                    }
-                                    aria-label={`Section scope for ${inst.name}`}
-                                    className="px-2 py-0.5 rounded border border-[#DDD8CE] dark:border-white/15 bg-white dark:bg-[#0A0A0C] font-mono-tabular text-[10px] font-semibold text-[#5B3B96] dark:text-[#D5C4F7]"
-                                  >
-                                    <option value="ALL">All Sections</option>
-                                    {selectOptions.map((s) => (
-                                      <option key={`inst-${inst.professor_id}-${s}`} value={s}>
-                                        {s}
-                                      </option>
-                                    ))}
-                                  </select>
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleUpdateInstructorSection(inst.professor_id, ['ALL'])
+                                      }
+                                      className={`px-1.5 py-0.5 rounded font-mono-tabular text-[10px] font-semibold border ${
+                                        isAll
+                                          ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
+                                          : 'bg-white text-[#5C5B57] border-[#DDD8CE]'
+                                      }`}
+                                    >
+                                      All
+                                    </button>
+                                    {selectOptions.map((s) => {
+                                      const active =
+                                        !isAll &&
+                                        secs.some((x) => x.toLowerCase() === s.toLowerCase());
+                                      return (
+                                        <button
+                                          key={`inst-${inst.professor_id}-${s}`}
+                                          type="button"
+                                          onClick={() => {
+                                            const base = isAll ? [] : secs;
+                                            const next = active
+                                              ? base.filter((x) => x.toLowerCase() !== s.toLowerCase())
+                                              : [...base, s];
+                                            handleUpdateInstructorSection(
+                                              inst.professor_id,
+                                              next.length > 0 ? next : ['ALL']
+                                            );
+                                          }}
+                                          className={`px-1.5 py-0.5 rounded font-mono-tabular text-[10px] font-semibold border ${
+                                            active
+                                              ? 'bg-[#E04F33] text-white border-[#E04F33]'
+                                              : 'bg-white text-[#5C5B57] border-[#DDD8CE]'
+                                          }`}
+                                        >
+                                          {s}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
                                 );
                               }
                               return (
@@ -345,24 +399,63 @@ export const ClassroomPeopleTab: React.FC<ClassroomPeopleTabProps> = ({
                         onChange={(e) => setNewTaForm({ ...newTaForm, public_batch: e.target.value })}
                         className="px-2.5 py-1.5 rounded-lg border border-[#E5E2DC] dark:border-white/15 bg-white dark:bg-[#0A0A0C]/80 focus:outline-none focus:border-[#896ABD]"
                       />
-                      <select
-                        value={taSection}
-                        onChange={(e) => setTaSection(e.target.value)}
-                        aria-label="TA Section Scope"
-                        className="px-2.5 py-1.5 rounded-lg border border-[#E5E2DC] dark:border-white/15 bg-white dark:bg-[#0A0A0C]/80 focus:outline-none focus:border-[#896ABD] font-mono-tabular"
-                      >
+                      <input
+                        type="text"
+                        placeholder="Lab / Doubt Hours (optional)"
+                        value={newTaForm.lab_hours}
+                        onChange={(e) => setNewTaForm({ ...newTaForm, lab_hours: e.target.value })}
+                        className="px-2.5 py-1.5 rounded-lg border border-[#E5E2DC] dark:border-white/15 bg-white dark:bg-[#0A0A0C]/80 focus:outline-none focus:border-[#896ABD]"
+                      />
+                      <div className="flex flex-wrap items-center gap-1 col-span-full sm:col-span-2">
+                        <span className="text-[11px] font-mono-tabular text-[#5C5B57] mr-1">
+                          Sections:
+                        </span>
                         {perms.can_manage_all_sections && (
-                          <option value="ALL">All Sections</option>
+                          <button
+                            type="button"
+                            onClick={() => setTaSection('ALL')}
+                            className={`px-2 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border ${
+                              taSection === 'ALL'
+                                ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
+                                : 'bg-white text-[#353430] border-[#DDD8CE]'
+                            }`}
+                          >
+                            All
+                          </button>
                         )}
                         {(perms.can_manage_all_sections
                           ? offeringSectionsList
                           : myAssignedSections
-                        ).map((sec) => (
-                          <option key={`ta-sec-${sec}`} value={sec}>
-                            {sec}
-                          </option>
-                        ))}
-                      </select>
+                        ).map((sec) => {
+                          const selectedList =
+                            taSection === 'ALL'
+                              ? []
+                              : taSection.split(',').map((s) => s.trim()).filter(Boolean);
+                          const active = selectedList.some(
+                            (s) => s.toLowerCase() === sec.toLowerCase()
+                          );
+                          return (
+                            <button
+                              key={`ta-sec-${sec}`}
+                              type="button"
+                              onClick={() => {
+                                const next = active
+                                  ? selectedList.filter((s) => s.toLowerCase() !== sec.toLowerCase())
+                                  : [...selectedList, sec];
+                                if (next.length > 0) setTaSection(next.join(', '));
+                                else if (perms.can_manage_all_sections) setTaSection('ALL');
+                              }}
+                              className={`px-2 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border ${
+                                active
+                                  ? 'bg-[#E04F33] text-white border-[#E04F33]'
+                                  : 'bg-white text-[#353430] border-[#DDD8CE]'
+                              }`}
+                            >
+                              {sec}
+                            </button>
+                          );
+                        })}
+                      </div>
                       <button
                         type="submit"
                         className="px-3 py-1.5 rounded-lg bg-[#E04F33] hover:opacity-90 text-white font-semibold"
@@ -396,6 +489,86 @@ export const ClassroomPeopleTab: React.FC<ClassroomPeopleTabProps> = ({
                                     ? ta.assigned_sections
                                     : ['ALL'];
                                 const isAll = secs.some((s) => s.toUpperCase() === 'ALL');
+                                if (perms.can_manage_course) {
+                                  const taOpts = perms.can_manage_all_sections
+                                    ? Array.from(new Set([...offeringSectionsList, ...(isAll ? [] : secs)]))
+                                    : myAssignedSections.filter((s) => s.toUpperCase() !== 'ALL');
+                                  return (
+                                    <div className="flex flex-wrap items-center gap-1">
+                                      {perms.can_manage_all_sections && (
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            try {
+                                              await classroomApi.updateTA(Number(off.id), ta.id, {
+                                                assigned_sections: ['ALL'],
+                                              });
+                                              showToast('Updated TA section scope', 'success');
+                                              await loadWorkspace(Number(off.id), { forceSilent: true });
+                                            } catch (err: any) {
+                                              showToast(
+                                                err?.response?.data?.detail || 'Could not update TA section',
+                                                'error'
+                                              );
+                                            }
+                                          }}
+                                          className={`px-1.5 py-0.5 rounded font-mono-tabular text-[10px] font-semibold border ${
+                                            isAll
+                                              ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
+                                              : 'bg-white text-[#5C5B57] border-[#DDD8CE]'
+                                          }`}
+                                        >
+                                          All
+                                        </button>
+                                      )}
+                                      {taOpts.map((s) => {
+                                        const active =
+                                          !isAll &&
+                                          secs.some((x) => x.toLowerCase() === s.toLowerCase());
+                                        return (
+                                          <button
+                                            key={`ta-row-${ta.id}-${s}`}
+                                            type="button"
+                                            onClick={async () => {
+                                              const base = isAll ? [] : secs;
+                                              const next = active
+                                                ? base.filter((x) => x.toLowerCase() !== s.toLowerCase())
+                                                : [...base, s];
+                                              const resolved =
+                                                next.length > 0
+                                                  ? next
+                                                  : perms.can_manage_all_sections
+                                                    ? ['ALL']
+                                                    : [s];
+                                              try {
+                                                await classroomApi.updateTA(Number(off.id), ta.id, {
+                                                  assigned_sections: resolved,
+                                                });
+                                                showToast('Updated TA section scope', 'success');
+                                                await loadWorkspace(Number(off.id), {
+                                                  forceSilent: true,
+                                                });
+                                              } catch (err: any) {
+                                                showToast(
+                                                  err?.response?.data?.detail ||
+                                                    'Could not update TA section',
+                                                  'error'
+                                                );
+                                              }
+                                            }}
+                                            className={`px-1.5 py-0.5 rounded font-mono-tabular text-[10px] font-semibold border ${
+                                              active
+                                                ? 'bg-[#E04F33] text-white border-[#E04F33]'
+                                                : 'bg-white text-[#5C5B57] border-[#DDD8CE]'
+                                            }`}
+                                          >
+                                            {s}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  );
+                                }
                                 return (
                                   <span
                                     className={`px-2 py-0.5 rounded font-mono-tabular text-[10px] font-semibold ${
@@ -701,6 +874,7 @@ export const ClassroomPeopleTab: React.FC<ClassroomPeopleTabProps> = ({
                     !studentPreviewSection &&
                     Boolean(perms.is_instructor || perms.is_admin || perms.is_ta)
                   }
+                  previewSection={studentPreviewSection}
                   onToast={showToast}
                 />
 

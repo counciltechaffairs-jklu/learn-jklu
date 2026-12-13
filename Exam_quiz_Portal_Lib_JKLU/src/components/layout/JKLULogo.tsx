@@ -4,12 +4,20 @@ import { useTheme } from '@/contexts/ThemeContext';
 interface JKLULogoProps {
   className?: string;
   size?: 'xs' | 'sm' | 'md' | 'lg';
+  variant?: 'auto' | 'light' | 'dark';
 }
 
-const JKLULogo: React.FC<JKLULogoProps> = ({ className = '', size = 'sm' }) => {
+const JKLULogo: React.FC<JKLULogoProps> = ({ className = '', size = 'sm', variant = 'auto' }) => {
   const { theme } = useTheme();
 
-  const logoSrc = theme === 'dark' ? '/white_jklu_logo.png' : '/black_jklu_logo.png';
+  const logoSrc =
+    variant === 'light'
+      ? '/white_jklu_logo.png'
+      : variant === 'dark'
+        ? '/black_jklu_logo.png'
+        : theme === 'dark'
+          ? '/white_jklu_logo.png'
+          : '/black_jklu_logo.png';
 
   const sizeClasses = {
     xs: 'h-7 w-auto',

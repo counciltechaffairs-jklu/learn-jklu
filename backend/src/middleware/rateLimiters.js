@@ -1,10 +1,36 @@
 import rateLimit from 'express-rate-limit';
+import {
+  incrementRateLimitCounter,
+  decrementRateLimitCounter,
+  resetRateLimitCounter,
+} from '../config/cache.js';
+
+export function createHybridRateLimitStore(prefix = 'rl') {
+  let windowMs = 60 * 1000;
+  return {
+    localKeys: false,
+    prefix: `${prefix}:`,
+    init(options) {
+      if (options?.windowMs) windowMs = Number(options.windowMs);
+    },
+    async increment(key) {
+      return incrementRateLimitCounter(`${prefix}:${key}`, windowMs);
+    },
+    async decrement(key) {
+      return decrementRateLimitCounter(`${prefix}:${key}`);
+    },
+    async resetKey(key) {
+      return resetRateLimitCounter(`${prefix}:${key}`);
+    },
+  };
+}
 
 export const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 300,
   standardHeaders: true,
   legacyHeaders: false,
+  store: createHybridRateLimitStore('api'),
   message: { detail: 'Too many requests, please slow down.' },
 });
 
@@ -14,7 +40,27 @@ export const authLimiter = rateLimit({
   skipSuccessfulRequests: true,
   standardHeaders: true,
   legacyHeaders: false,
+  store: createHybridRateLimitStore('auth'),
   message: { detail: 'Too many failed authentication attempts. Please try again in 15 minutes.' },
+});
+
+export const registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  skipSuccessfulRequests: false,
+  standardHeaders: true,
+  legacyHeaders: false,
+  store: createHybridRateLimitStore('register'),
+  message: { detail: 'Too many registration attempts from this IP. Please try again later.' },
+});
+
+export const attendanceCheckinLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  store: createHybridRateLimitStore('checkin'),
+  message: { detail: 'Too many attendance check-in attempts. Please wait 15 minutes.' },
 });
 
 export const uploadLimiter = rateLimit({
@@ -22,6 +68,7 @@ export const uploadLimiter = rateLimit({
   max: 25,
   standardHeaders: true,
   legacyHeaders: false,
+  store: createHybridRateLimitStore('upload'),
   message: { detail: 'Upload rate limit exceeded. Please wait before uploading again.' },
 });
 
@@ -30,6 +77,7 @@ export const previewDownloadLimiter = rateLimit({
   max: 30,
   standardHeaders: true,
   legacyHeaders: false,
+  store: createHybridRateLimitStore('preview'),
   message: { detail: 'Too many preview/download requests. Please wait a minute and try again.' },
 });
 
@@ -38,6 +86,7 @@ export const batchDownloadLimiter = rateLimit({
   max: 5,
   standardHeaders: true,
   legacyHeaders: false,
+  store: createHybridRateLimitStore('batchzip'),
   message: { detail: 'Batch download limit reached (max 5 bundles per 10 minutes). Please wait.' },
 });
 
@@ -46,6 +95,7 @@ export const joinCodeLimiter = rateLimit({
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
+  store: createHybridRateLimitStore('joincode'),
   message: { detail: 'Too many class join-code attempts. Please wait 15 minutes.' },
 });
 
@@ -54,6 +104,7 @@ export const profileWriteLimiter = rateLimit({
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
+  store: createHybridRateLimitStore('profile'),
   message: { detail: 'Too many profile updates. Please slow down.' },
 });
 
@@ -62,6 +113,7 @@ export const catalogBulkLimiter = rateLimit({
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
+  store: createHybridRateLimitStore('catalog'),
   message: { detail: 'Too many catalog export requests. Please wait a minute.' },
 });
 
@@ -70,6 +122,7 @@ export const adminSecretVerifyLimiter = rateLimit({
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
+  store: createHybridRateLimitStore('adminverify'),
   message: { detail: 'Too many admin portal verification attempts. Please try again later.' },
 });
 

@@ -16,12 +16,15 @@ if (!isExternalPg) {
     console.log(
       `⚡ Starting Learn JKLU Express Cluster with ${NUM_WORKERS} workers (PostgreSQL Pool mode)...`
     );
+    const { initDatabaseAndSeed, closeDb } = await import('./config/db.js');
+    await initDatabaseAndSeed();
+    await closeDb();
     for (let i = 0; i < NUM_WORKERS; i++) {
-      cluster.fork();
+      cluster.fork({ SKIP_BOOT_DDL: '1' });
     }
     cluster.on('exit', (worker) => {
       console.warn(`⚠️ Worker ${worker.process.pid} exited. Spawning replacement...`);
-      cluster.fork();
+      cluster.fork({ SKIP_BOOT_DDL: '1' });
     });
   } else {
     await import('./server.js');

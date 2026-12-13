@@ -35,9 +35,25 @@ export const classroomApi = {
   listOfferings: () =>
     API.client.get<{ items: Offering[]; tasks?: any[] }>('/classroom/offerings').then((r) => r.data),
 
-  getWorkspace: (offeringId: number, config?: AxiosRequestConfig) =>
+  getWorkspace: (
+    offeringId: number,
+    config?: AxiosRequestConfig & { previewSection?: string | null }
+  ) => {
+    const { previewSection, ...axiosConfig } = config || {};
+    const q = previewSection
+      ? `?preview=student&section=${encodeURIComponent(previewSection)}`
+      : '';
+    return API.client
+      .get<ClassroomWorkspace>(`/classroom/offerings/${offeringId}${q}`, axiosConfig)
+      .then((r) => r.data);
+  },
+
+  releaseOffering: (offeringId: number, autoEnroll = true) =>
     API.client
-      .get<ClassroomWorkspace>(`/classroom/offerings/${offeringId}`, config)
+      .post<{ offering?: Offering; auto_enrolled_count?: number; message?: string }>(
+        `/classroom/offerings/${offeringId}/release`,
+        { auto_enroll: autoEnroll }
+      )
       .then((r) => r.data),
 
   getAnalytics: (offeringId: number) =>
@@ -159,6 +175,9 @@ export const classroomApi = {
   listRequests: (offeringId: number) =>
     API.client.get<{ requests: any[] }>(`/classroom/offerings/${offeringId}/requests`).then((r) => r.data),
 
+  listMyRequests: (offeringId: number) =>
+    API.client.get<{ requests: any[] }>(`/classroom/offerings/${offeringId}/my-requests`).then((r) => r.data),
+
   submitEnrollmentRequest: (offeringId: number, payload: Record<string, any>) =>
     API.client
       .post<{ message?: string }>(`/classroom/offerings/${offeringId}/enrollment-request`, payload)
@@ -169,8 +188,16 @@ export const classroomApi = {
       .post<{ message?: string }>(`/classroom/offerings/${offeringId}/section-change-request`, payload)
       .then((r) => r.data),
 
-  reviewRequest: (requestId: number, status: 'APPROVED' | 'REJECTED') =>
-    API.client.patch(`/classroom/requests/${requestId}`, { status }).then((r) => r.data),
+  cancelRequest: (requestId: number) =>
+    API.client.delete<{ message?: string }>(`/classroom/requests/${requestId}`).then((r) => r.data),
+
+  reviewRequest: (requestId: number, status: 'APPROVED' | 'REJECTED', reviewerNote?: string) =>
+    API.client
+      .patch(`/classroom/requests/${requestId}`, {
+        status,
+        ...(reviewerNote ? { reviewer_note: reviewerNote } : {}),
+      })
+      .then((r) => r.data),
 
   // Stream: Announcements, Comments, Read Receipts, Polls, Office Hours
   createAnnouncement: (offeringId: number, payload: Record<string, any>) =>
@@ -199,11 +226,23 @@ export const classroomApi = {
   markAnnouncementSeen: (announcementId: number) =>
     API.client.post(`/classroom/announcements/${announcementId}/seen`).then((r) => r.data),
 
+  markAnnouncementsSeenBulk: (offeringId: number, announcementIds: number[]) =>
+    API.client
+      .post<{ ok: boolean; counts: Record<number, number> }>(
+        `/classroom/offerings/${offeringId}/announcements/seen-bulk`,
+        { announcement_ids: announcementIds }
+      )
+      .then((r) => r.data),
+
   getAnnouncementSeen: (announcementId: number) =>
     API.client.get<any>(`/classroom/announcements/${announcementId}/seen`).then((r) => r.data),
 
-  listPolls: (offeringId: number) =>
-    API.client.get<{ polls: any[] }>(`/classroom/offerings/${offeringId}/polls`).then((r) => r.data),
+  listPolls: (offeringId: number, previewSection?: string | null) => {
+    const q = previewSection
+      ? `?preview=student&section=${encodeURIComponent(previewSection)}`
+      : '';
+    return API.client.get<{ polls: any[] }>(`/classroom/offerings/${offeringId}/polls${q}`).then((r) => r.data);
+  },
 
   createPoll: (offeringId: number, payload: Record<string, any>) =>
     API.client.post(`/classroom/offerings/${offeringId}/polls`, payload).then((r) => r.data),
@@ -217,8 +256,14 @@ export const classroomApi = {
   deletePoll: (pollId: number) =>
     API.client.delete(`/classroom/polls/${pollId}`).then((r) => r.data),
 
-  listOfficeHours: (offeringId: number) =>
-    API.client.get<{ slots: any[] }>(`/classroom/offerings/${offeringId}/office-hours`).then((r) => r.data),
+  listOfficeHours: (offeringId: number, previewSection?: string | null) => {
+    const q = previewSection
+      ? `?preview=student&section=${encodeURIComponent(previewSection)}`
+      : '';
+    return API.client
+      .get<{ slots: any[] }>(`/classroom/offerings/${offeringId}/office-hours${q}`)
+      .then((r) => r.data);
+  },
 
   createOfficeHour: (offeringId: number, payload: Record<string, any>) =>
     API.client.post(`/classroom/offerings/${offeringId}/office-hours`, payload).then((r) => r.data),
@@ -342,10 +387,11 @@ export const classroomApi = {
       .post<any>(`/classroom/offerings/${offeringId}/marks-bulk`, { entries })
       .then((r) => r.data),
 
-  importTcsRoster: (offeringId: number, csvText: string) =>
+  importTcsRoster: (offeringId: number, csvText: string, defaultSection?: string) =>
     API.client
       .post<{ message?: string }>(`/classroom/offerings/${offeringId}/tcs-roster-import`, {
         csv_text: csvText,
+        ...(defaultSection ? { default_section: defaultSection } : {}),
       })
       .then((r) => r.data),
 
@@ -355,7 +401,9 @@ export const classroomApi = {
       .then((r) => r.data),
 
   getMyGrades: (offeringId: number, previewSection?: string | null) => {
-    const q = previewSection ? `?section=${encodeURIComponent(previewSection)}` : '';
+    const q = previewSection
+      ? `?preview=student&section=${encodeURIComponent(previewSection)}`
+      : '';
     return API.client.get<any>(`/classroom/offerings/${offeringId}/my-grades${q}`).then((r) => r.data);
   },
 
@@ -421,6 +469,9 @@ export const classroomApi = {
   createModule: (offeringId: number, payload: Record<string, any>) =>
     API.client.post(`/classroom/offerings/${offeringId}/modules`, payload).then((r) => r.data),
 
+  updateModule: (moduleId: number, payload: Record<string, any>) =>
+    API.client.patch(`/classroom/modules/${moduleId}`, payload).then((r) => r.data),
+
   deleteModule: (moduleId: number) =>
     API.client.delete(`/classroom/modules/${moduleId}`).then((r) => r.data),
 
@@ -462,7 +513,9 @@ export const classroomApi = {
       .then((r) => r.data),
 
   getMyAttendance: (offeringId: number, previewSection?: string | null) => {
-    const q = previewSection ? `?section=${encodeURIComponent(previewSection)}` : '';
+    const q = previewSection
+      ? `?preview=student&section=${encodeURIComponent(previewSection)}`
+      : '';
     return API.client.get<any>(`/classroom/offerings/${offeringId}/my-attendance${q}`).then((r) => r.data);
   },
 
@@ -491,8 +544,16 @@ export const classroomApi = {
       })
       .then((r) => r.data),
 
-  reviewOdRequest: (requestId: number, status: 'APPROVED' | 'REJECTED') =>
-    API.client.patch(`/classroom/od-requests/${requestId}`, { status }).then((r) => r.data),
+  getOdProofBlob: (requestId: number) =>
+    API.client.get<Blob>(`/classroom/od-requests/${requestId}/proof`, { responseType: 'blob' }).then((r) => r.data),
+
+  reviewOdRequest: (requestId: number, status: 'APPROVED' | 'REJECTED', reviewerNote?: string) =>
+    API.client
+      .patch(`/classroom/od-requests/${requestId}`, {
+        status,
+        ...(reviewerNote ? { reviewer_note: reviewerNote } : {}),
+      })
+      .then((r) => r.data),
 
   getCalendarSyncLink: () =>
     API.client

@@ -154,8 +154,12 @@ export const GroupFormationModal: React.FC<GroupFormationModalProps> = ({
                         <button
                           type="button"
                           onClick={async () => {
-                            await classroomApi.toggleLockGroup(g.id, !g.is_locked);
-                            await loadGroups();
+                            try {
+                              await classroomApi.toggleLockGroup(g.id, !g.is_locked);
+                              await loadGroups();
+                            } catch (err: any) {
+                              onToast(err?.response?.data?.detail || 'Could not update group lock', 'error');
+                            }
                           }}
                           className="p-1 rounded border border-[#DDD8CE] bg-white"
                           title={g.is_locked ? 'Unlock group' : 'Lock group'}
@@ -181,8 +185,12 @@ export const GroupFormationModal: React.FC<GroupFormationModalProps> = ({
                           <button
                             type="button"
                             onClick={async () => {
-                              await classroomApi.removeGroupMember(g.id, m.student_id);
-                              await Promise.all([loadGroups(), onChanged()]);
+                              try {
+                                await classroomApi.removeGroupMember(g.id, m.student_id);
+                                await Promise.all([loadGroups(), onChanged()]);
+                              } catch (err: any) {
+                                onToast(err?.response?.data?.detail || 'Could not remove member', 'error');
+                              }
                             }}
                             className="text-rose-600 hover:bg-rose-50 p-0.5 rounded"
                           >

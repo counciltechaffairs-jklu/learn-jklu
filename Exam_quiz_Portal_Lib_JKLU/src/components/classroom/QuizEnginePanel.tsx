@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -67,8 +67,31 @@ export const QuizEnginePanel: React.FC<QuizEnginePanelProps> = ({
     questions: any[];
   } | null>(null);
   const [answers, setAnswers] = useState<Record<string, any>>({});
+  const answersRef = useRef<Record<string, any>>({});
+  const submittingRef = useRef(false);
+  const [submittingAttempt, setSubmittingAttempt] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [secondsLeft, setSecondsLeft] = useState<number>(0);
   const [resultModal, setResultModal] = useState<any | null>(null);
+
+  useEffect(() => {
+    answersRef.current = answers;
+    if (activeRun?.attempt_id) {
+      try {
+        localStorage.setItem(`quiz_draft_${activeRun.attempt_id}`, JSON.stringify(answers));
+      } catch {}
+    }
+  }, [answers, activeRun?.attempt_id]);
+
+  useEffect(() => {
+    if (!activeRun) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [activeRun]);
 
   const loadQuizzes = async () => {
     try {
@@ -130,6 +153,19 @@ export const QuizEnginePanel: React.FC<QuizEnginePanelProps> = ({
       onToast(resData?.message || 'Quiz published & synced to Gradebook', 'success');
       setShowBuilder(false);
       setQuizTitle('');
+      setDurationMin('15');
+      setEndsAt('');
+      setQuestions([
+        {
+          id: `q_${Date.now()}`,
+          question_type: 'MCQ',
+          prompt: '',
+          options: ['Option A', 'Option B', 'Option C', 'Option D'],
+          correct_answers: ['Option A'],
+          marks: 2,
+          explanation: '',
+        },
+      ]);
       await Promise.all([loadQuizzes(), onRefreshWorkspace()]);
     } catch (err: any) {
       onToast(err?.response?.data?.detail || 'Failed to create quiz', 'error');
@@ -154,7 +190,13 @@ export const QuizEnginePanel: React.FC<QuizEnginePanelProps> = ({
   const handleStartQuiz = async (quiz: any) => {
     try {
       const resData = await classroomApi.startQuiz(quiz.id);
-      setAnswers({});
+      let restored: Record<string, any> = {};
+      try {
+        const saved = localStorage.getItem(`quiz_draft_${resData.attempt_id}`);
+        if (saved) restored = JSON.parse(saved);
+      } catch {}
+      answersRef.current = restored;
+      setAnswers(restored);
       setActiveRun({
         quiz,
         attempt_id: resData.attempt_id,
@@ -167,16 +209,28 @@ export const QuizEnginePanel: React.FC<QuizEnginePanelProps> = ({
   };
 
   const handleSubmitAttempt = async () => {
-    if (!activeRun) return;
+    if (!activeRun || submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmittingAttempt(true);
+    setSubmitError(null);
     const run = activeRun;
-    setActiveRun(null);
+    const payloadAnswers = answersRef.current;
     try {
-      const resData = await classroomApi.submitQuizAttempt(run.attempt_id, answers);
+      const resData = await classroomApi.submitQuizAttempt(run.attempt_id, payloadAnswers);
+      try {
+        localStorage.removeItem(`quiz_draft_${run.attempt_id}`);
+      } catch {}
+      setActiveRun(null);
       onToast(resData?.message || 'Quiz auto-graded!', 'success');
       setResultModal({ title: run.quiz.title, ...resData });
       await Promise.all([loadQuizzes(), onRefreshWorkspace()]);
     } catch (err: any) {
-      onToast(err?.response?.data?.detail || 'Failed to submit quiz', 'error');
+      const msg = err?.response?.data?.detail || 'Failed to submit quiz. Please retry.';
+      setSubmitError(msg);
+      onToast(msg, 'error');
+    } finally {
+      submittingRef.current = false;
+      setSubmittingAttempt(false);
     }
   };
 
@@ -413,6 +467,7 @@ export const QuizEnginePanel: React.FC<QuizEnginePanelProps> = ({
                       <div key={oi} className="flex items-center gap-1.5">
                         <input
                           type={q.question_type === 'MULTI_SELECT' ? 'checkbox' : 'radio'}
+                          name={`builder-q-${q.id || idx}`}
                           checked={(q.correct_answers || []).includes(opt)}
                           onChange={(e) => {
                             const copy = [...questions];
@@ -468,6 +523,17 @@ export const QuizEnginePanel: React.FC<QuizEnginePanelProps> = ({
                     className="w-full px-3 py-1.5 rounded-lg border border-[#DDD8CE] bg-white"
                   />
                 )}
+                <input
+                  type="text"
+                  placeholder="Optional explanation shown to students after submission..."
+                  value={q.explanation || ''}
+                  onChange={(e) => {
+                    const copy = [...questions];
+                    copy[idx] = { ...copy[idx], explanation: e.target.value };
+                    setQuestions(copy);
+                  }}
+                  className="w-full px-3 py-1.5 rounded-lg border border-[#DDD8CE] bg-white text-[11px]"
+                />
               </div>
             ))}
           </div>
@@ -526,12 +592,18 @@ export const QuizEnginePanel: React.FC<QuizEnginePanelProps> = ({
                     </div>
                     <h4 className="text-base font-semibold text-[#0A0A0C] mt-1">{qz.title}</h4>
                   </div>
-                  {qz.can_edit && (
+                  {effectiveStaff && canCreate && qz.can_edit && (
                     <button
                       type="button"
                       onClick={async () => {
-                        await classroomApi.deleteQuiz(qz.id);
-                        await Promise.all([loadQuizzes(), onRefreshWorkspace()]);
+                        if (!window.confirm(`Delete quiz "${qz.title}" and all attempts?`)) return;
+                        try {
+                          await classroomApi.deleteQuiz(qz.id);
+                          onToast('Quiz deleted', 'success');
+                          await Promise.all([loadQuizzes(), onRefreshWorkspace()]);
+                        } catch (err: any) {
+                          onToast(err?.response?.data?.detail || 'Failed to delete quiz', 'error');
+                        }
                       }}
                       className="p-1.5 rounded-lg border border-rose-500/25 text-rose-600"
                     >
@@ -546,9 +618,31 @@ export const QuizEnginePanel: React.FC<QuizEnginePanelProps> = ({
                       {qz.attempt_count || 0} student attempts
                     </span>
                   ) : done ? (
-                    <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-700 font-mono-tabular font-semibold inline-flex items-center gap-1">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      Scored {qz.my_attempt.score}/{qz.max_marks}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-700 font-mono-tabular font-semibold inline-flex items-center gap-1">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Scored {qz.my_attempt.score}/{qz.max_marks}
+                      </span>
+                      {Array.isArray(qz.my_review) && qz.my_review.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setResultModal({
+                              title: qz.title,
+                              score: qz.my_attempt.score,
+                              max_marks: qz.max_marks,
+                              review: qz.my_review,
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-lg border border-[#896ABD]/40 text-[#5B3B96] hover:bg-[#896ABD]/10 font-semibold"
+                        >
+                          Review Attempt
+                        </button>
+                      )}
+                    </div>
+                  ) : qz.ends_at && Date.now() > new Date(qz.ends_at).getTime() ? (
+                    <span className="px-3 py-1.5 rounded-lg bg-black/[0.06] text-[#5C5B57] font-mono-tabular font-semibold">
+                      Quiz Closed
                     </span>
                   ) : (
                     <button
@@ -643,13 +737,23 @@ export const QuizEnginePanel: React.FC<QuizEnginePanelProps> = ({
               ))}
             </div>
 
-            <div className="px-5 py-3.5 border-t border-[#E5E2DC] flex justify-end gap-2 bg-[#FAF9F6]">
+            <div className="px-5 py-3.5 border-t border-[#E5E2DC] flex items-center justify-between gap-3 bg-[#FAF9F6]">
+              {submitError ? (
+                <span className="text-xs font-medium text-rose-600">{submitError}</span>
+              ) : (
+                <span />
+              )}
               <button
                 type="button"
+                disabled={submittingAttempt}
                 onClick={handleSubmitAttempt}
-                className="px-5 py-2 rounded-xl bg-[#0A0A0C] hover:bg-[#E04F33] text-white font-semibold"
+                className="px-5 py-2 rounded-xl bg-[#0A0A0C] hover:bg-[#E04F33] disabled:opacity-50 text-white font-semibold"
               >
-                Submit &amp; Auto-Grade Quiz
+                {submittingAttempt
+                  ? 'Submitting...'
+                  : submitError
+                    ? 'Retry Submit'
+                    : 'Submit & Auto-Grade Quiz'}
               </button>
             </div>
           </div>
@@ -679,17 +783,27 @@ export const QuizEnginePanel: React.FC<QuizEnginePanelProps> = ({
             <div className="space-y-2">
               {(resultModal.review || []).map((r: any, idx: number) => (
                 <div
-                  key={r.id}
-                  className={`p-2.5 rounded-lg border ${
+                  key={r.id || idx}
+                  className={`p-2.5 rounded-lg border space-y-1 ${
                     r.is_correct ? 'border-emerald-200 bg-emerald-50/50' : 'border-rose-200 bg-rose-50/50'
                   }`}
                 >
                   <div className="font-semibold">
-                    Q{idx + 1}: {r.is_correct ? 'Correct' : 'Incorrect'} ({r.earned_marks}/{r.max_marks})
+                    Q{idx + 1}{r.prompt ? `. ${r.prompt}` : ':'} {r.is_correct ? 'Correct' : 'Incorrect'} ({r.earned_marks}/{r.max_marks})
                   </div>
+                  {r.student_answer !== undefined && (
+                    <div className="text-[11px] text-[#353430]">
+                      Your answer: {Array.isArray(r.student_answer) ? r.student_answer.join(', ') : String(r.student_answer || '—')}
+                    </div>
+                  )}
                   {r.correct_answers && (
-                    <div className="text-[11px] text-[#5C5B57] mt-0.5">
-                      Answer: {r.correct_answers.join(', ')}
+                    <div className="text-[11px] text-[#5C5B57]">
+                      Correct Answer: {r.correct_answers.join(', ')}
+                    </div>
+                  )}
+                  {r.explanation && (
+                    <div className="text-[11px] text-[#5B3B96] italic">
+                      {r.explanation}
                     </div>
                   )}
                 </div>

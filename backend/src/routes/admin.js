@@ -200,10 +200,13 @@ router.get('/diagnose/files', requirePaperAdmin, async (_req, res) => {
   });
 });
 
-router.get('/verification-requests', requireVerificationAdmin, async (_req, res) => {
+router.get('/verification-requests', requireVerificationAdmin, async (req, res) => {
   const db = await getDb();
+  const limit = Math.min(500, parsePositiveInt(req.query.limit) || 200);
+  const offset = Math.max(0, Number(req.query.offset) || 0);
   const result = await db.query(
-    `SELECT ${USER_COLS} FROM users WHERE is_admin = FALSE AND id_card_path IS NOT NULL AND COALESCE(id_verified, FALSE) = FALSE AND verified_at IS NULL ORDER BY created_at DESC`
+    `SELECT ${USER_COLS} FROM users WHERE is_admin = FALSE AND id_card_path IS NOT NULL AND COALESCE(id_verified, FALSE) = FALSE AND verified_at IS NULL ORDER BY created_at DESC LIMIT $1 OFFSET $2`,
+    [limit, offset]
   );
   res.json(result.rows.map((r) => formatUserResponse(r)));
 });

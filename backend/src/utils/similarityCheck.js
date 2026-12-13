@@ -166,10 +166,10 @@ export function computeAssignmentSimilarity(submissions = [], thresholdPct = 40)
         flaggedPairs.push({
           submission_a_id: a.id,
           student_a_name: a.student_name,
-          student_a_roll_no: a.student_a_roll_no,
+          student_a_roll_no: a.student_roll_no ?? null,
           submission_b_id: b.id,
           student_b_name: b.student_name,
-          student_b_roll_no: b.student_b_roll_no,
+          student_b_roll_no: b.student_roll_no ?? null,
           similarity_pct: pct,
           match_reason: reason,
         });

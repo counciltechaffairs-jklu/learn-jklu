@@ -323,18 +323,28 @@ export const MyGradesAttendancePanel: React.FC<MyGradesAttendancePanelProps> = (
                     </td>
                     <td className="py-3 px-4 text-right">
                       {rr ? (
-                        <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-mono-tabular text-[10px] font-semibold ${
-                            rr.status === 'APPROVED'
-                              ? 'bg-emerald-500/15 text-emerald-700'
-                              : rr.status === 'REJECTED'
-                                ? 'bg-rose-500/15 text-rose-700'
-                                : 'bg-amber-500/15 text-amber-800'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3 h-3" />
-                          {rr.status}
-                        </span>
+                        <div className="inline-flex flex-col items-end gap-1">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-mono-tabular text-[10px] font-semibold ${
+                              rr.status === 'APPROVED'
+                                ? 'bg-emerald-500/15 text-emerald-700'
+                                : rr.status === 'REJECTED'
+                                  ? 'bg-rose-500/15 text-rose-700'
+                                  : 'bg-amber-500/15 text-amber-800'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            {rr.status}
+                            {rr.new_marks !== null && rr.new_marks !== undefined && rr.status === 'APPROVED'
+                              ? ` → ${rr.new_marks}/${it.max_marks}`
+                              : ''}
+                          </span>
+                          {rr.reviewer_note && (
+                            <span className="text-[10px] text-[#5C5B57] max-w-[200px] text-right">
+                              Note: {rr.reviewer_note}
+                            </span>
+                          )}
+                        </div>
                       ) : it.reeval_enabled && it.marks_obtained !== null && it.submission_id ? (
                         <button
                           type="button"

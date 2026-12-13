@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import { getDb, withTransaction } from '../config/db.js';
 import { invalidateCachePrefix } from '../config/cache.js';
 import { parsePositiveInt } from '../config/env.js';
@@ -8,7 +7,7 @@ import {
   isFullAdminUser,
 } from '../middleware/auth.js';
 import { joinCodeLimiter } from '../middleware/rateLimiters.js';
-import { paperUpload, validateUploadedFileMagic } from '../middleware/uploads.js';
+import { createMemoryUpload } from '../middleware/uploads.js';
 import {
   normalizeSectionName,
   parseSectionsList,
@@ -40,6 +39,31 @@ import {
 } from '../utils/security.js';
 
 const router = createAsyncRouter();
+
+const OFFERING_PLAIN_COLS = `
+  id, course_id, course_code, course_name, academic_session, programme, batch_year,
+  semester, section, sections, credits, join_code, auto_enroll, is_released,
+  tcs_ion_course_id, syllabus_drive_url, course_desc_pdf_name, course_desc_pdf_size,
+  course_desc_pdf_uploaded_at, description, banner_image_url, reeval_enabled,
+  grade_weights, is_archived, created_at, updated_at
+`;
+const OFFERING_CO_COLS = OFFERING_PLAIN_COLS.trim()
+  .split(',')
+  .map((c) => `co.${c.trim()}`)
+  .join(', ');
+const SUBMISSION_META_COLS = `
+  s.id, s.assignment_id, s.student_id, s.student_name, s.student_email, s.student_roll_no,
+  s.submission_url, s.drive_file_id, s.file_name, s.file_mime, s.file_size, s.upload_mode,
+  s.submission_notes, s.is_late, s.late_minutes, s.late_penalty_applied, s.shared_with_prof,
+  s.file_sha256, s.drive_modified_time, s.rubric_scores, s.group_id, s.version_count,
+  s.marks_obtained, s.feedback, s.graded_by_name, s.graded_at, s.submitted_at, s.updated_at
+`;
+
+const syllabusMemoryUpload = createMemoryUpload({
+  maxFileSizeMb: process.env.VERCEL ? 4 : 10,
+  allowedExtensions: ['.pdf'],
+  invalidTypeMessage: 'Only PDF files are allowed',
+});
 
 function formatOfferingPublicFields(rawRow, includeJoinCode = false) {
   if (!rawRow) return rawRow;
@@ -99,9 +123,9 @@ router.get('/classroom/offerings', requireAuth, async (req, res) => {
       db.query('SELECT COUNT(*)::int AS total FROM course_offerings'),
       db.query(
         `SELECT
-           co.*,
+           ${OFFERING_CO_COLS},
            (SELECT COUNT(*)::int FROM course_enrollments ce WHERE ce.offering_id = co.id) AS enrolled_count,
-           (SELECT COUNT(*)::int FROM classroom_announcements ca WHERE ca.offering_id = co.id) AS announcement_count,
+           (SELECT COUNT(*)::int FROM classroom_announcements ca WHERE ca.offering_id = co.id AND (ca.scheduled_for IS NULL OR ca.scheduled_for <= NOW())) AS announcement_count,
            (SELECT COUNT(*)::int FROM classroom_assignments cas WHERE cas.offering_id = co.id) AS assignment_count
          FROM course_offerings co
          ORDER BY co.programme ASC, co.semester ASC, co.course_code ASC
@@ -119,10 +143,13 @@ router.get('/classroom/offerings', requireAuth, async (req, res) => {
         WHERE ct.offering_id = co.id
           AND (ct.user_id = $1 OR ($3::boolean = TRUE AND LOWER(ct.public_email) = LOWER($2)))
       )
-      OR EXISTS (
-        SELECT 1 FROM course_enrollments ce
-        WHERE ce.offering_id = co.id
-          AND (ce.student_id = $1 OR LOWER(ce.student_email) = LOWER($2))
+      OR (
+        co.is_released = TRUE
+        AND EXISTS (
+          SELECT 1 FROM course_enrollments ce
+          WHERE ce.offering_id = co.id
+            AND (ce.student_id = $1 OR LOWER(ce.student_email) = LOWER($2))
+        )
       )
     `;
     const [cnt, rows] = await Promise.all([
@@ -132,9 +159,9 @@ router.get('/classroom/offerings', requireAuth, async (req, res) => {
       ),
       db.query(
         `SELECT
-           co.*,
+           ${OFFERING_CO_COLS},
            (SELECT COUNT(*)::int FROM course_enrollments ce WHERE ce.offering_id = co.id) AS enrolled_count,
-           (SELECT COUNT(*)::int FROM classroom_announcements ca WHERE ca.offering_id = co.id) AS announcement_count,
+           (SELECT COUNT(*)::int FROM classroom_announcements ca WHERE ca.offering_id = co.id AND (ca.scheduled_for IS NULL OR ca.scheduled_for <= NOW())) AS announcement_count,
            (SELECT COUNT(*)::int FROM classroom_assignments cas WHERE cas.offering_id = co.id) AS assignment_count
          FROM course_offerings co
          WHERE ${accessPredicate}
@@ -219,7 +246,7 @@ router.get('/classroom/offerings', requireAuth, async (req, res) => {
        LEFT JOIN assignment_submissions s ON s.assignment_id = ca.id AND s.student_id = $2
        WHERE ca.offering_id = ANY($1::int[])
        ORDER BY ca.due_at ASC NULLS LAST, ca.created_at DESC
-       LIMIT 60`,
+       LIMIT 250`,
       [offeringIds, user.id]
     ),
   ]);
@@ -309,10 +336,10 @@ router.get('/classroom/offerings', requireAuth, async (req, res) => {
         r.my_marks !== undefined
           ? Number(r.my_marks)
           : null,
-      total_submissions: Number(r.total_submissions || 0),
-      pending_grading: Number(r.pending_grading || 0),
+      total_submissions: isStaffHere ? Number(r.total_submissions || 0) : undefined,
+      pending_grading: isStaffHere ? Number(r.pending_grading || 0) : undefined,
     };
-    tasks.push(task);
+    if (tasks.length < 60) tasks.push(task);
     if (!tasksByOff.has(oid)) tasksByOff.set(oid, []);
     tasksByOff.get(oid).push(task);
   }
@@ -452,7 +479,7 @@ router.get('/classroom/offerings/:id', requireAuth, async (req, res) => {
   const user = req.user;
 
   const [offRes, perms, enrolled] = await Promise.all([
-    db.query('SELECT * FROM course_offerings WHERE id = $1 LIMIT 1', [offeringId]),
+    db.query(`SELECT ${OFFERING_PLAIN_COLS} FROM course_offerings WHERE id = $1 LIMIT 1`, [offeringId]),
     getCourseStaffPermissions(db, offeringId, user),
     isStudentEnrolled(db, offeringId, user),
   ]);
@@ -461,15 +488,35 @@ router.get('/classroom/offerings/:id', requireAuth, async (req, res) => {
     return;
   }
   const rawOffering = offRes.rows[0];
+  const isStaffRaw = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
 
-  if (!perms.is_admin && !perms.is_instructor && !perms.is_ta && !enrolled) {
+  if (!isStaffRaw && !enrolled) {
     res.status(403).json({
       detail: 'Access denied: you are not enrolled in or assigned to this course classroom.',
     });
     return;
   }
+  if (!isStaffRaw && !rawOffering.is_released) {
+    res.status(403).json({
+      detail: 'This course classroom has not been released by faculty yet.',
+    });
+    return;
+  }
 
-  const offering = formatOfferingPublicFields(rawOffering, perms.can_manage_course);
+  const previewActive = isStaffRaw && String(req.query.preview || '').toLowerCase() === 'student';
+  const isStaff = isStaffRaw && !previewActive;
+  const effectiveCanGrade = Boolean(perms.can_grade && !previewActive);
+  const offering = formatOfferingPublicFields(rawOffering, isStaff && perms.can_manage_course);
+
+  // Lazily mark overdue scheduled announcements so notifications aren't stuck unsent
+  await db
+    .query(
+      `UPDATE classroom_announcements
+       SET email_dispatched_at = NOW()
+       WHERE offering_id = $1 AND scheduled_for IS NOT NULL AND scheduled_for <= NOW() AND email_dispatched_at IS NULL`,
+      [offeringId]
+    )
+    .catch(() => {});
 
   const [instRes, taRes, annRes, asgnRes, enrRes] = await Promise.all([
     db.query(
@@ -557,16 +604,20 @@ router.get('/classroom/offerings/:id', requireAuth, async (req, res) => {
         )
       : Promise.resolve({ rows: [] }),
     asgnIds.length > 0
-      ? perms.can_grade
+      ? effectiveCanGrade
         ? db.query(
-            `SELECT * FROM assignment_submissions
-             WHERE assignment_id = ANY($1::int[])
-             ORDER BY submitted_at DESC`,
+            `SELECT ${SUBMISSION_META_COLS}, ag.name AS group_name
+             FROM assignment_submissions s
+             LEFT JOIN assignment_groups ag ON ag.id = s.group_id
+             WHERE s.assignment_id = ANY($1::int[])
+             ORDER BY s.submitted_at DESC`,
             [asgnIds]
           )
         : db.query(
-            `SELECT * FROM assignment_submissions
-             WHERE assignment_id = ANY($1::int[]) AND student_id = $2`,
+            `SELECT ${SUBMISSION_META_COLS}, ag.name AS group_name
+             FROM assignment_submissions s
+             LEFT JOIN assignment_groups ag ON ag.id = s.group_id
+             WHERE s.assignment_id = ANY($1::int[]) AND s.student_id = $2`,
             [asgnIds, user.id]
           )
       : Promise.resolve({ rows: [] }),
@@ -590,9 +641,11 @@ router.get('/classroom/offerings/:id', requireAuth, async (req, res) => {
       String(e.student_email).toLowerCase() === String(user.email).toLowerCase()
   );
 
-  const isStaff = Boolean(perms.is_admin || perms.is_instructor || perms.is_ta);
-  const mySection = myEnrollment?.section || 'Sec A';
   const availableSections = deriveOfferingSections(rawOffering, enrRes.rows, instRes.rows);
+  const previewSection = req.query.section
+    ? normalizeSectionName(req.query.section)
+    : availableSections[0] || 'Sec A';
+  const mySection = previewActive ? previewSection : myEnrollment?.section || 'Sec A';
 
   const studentSectionById = new Map();
   const studentSectionByEmail = new Map();
@@ -658,20 +711,22 @@ router.get('/classroom/offerings/:id', requireAuth, async (req, res) => {
           ? Boolean(a.reeval_enabled)
           : rawOffering.reeval_enabled !== false;
       const rawSubs = subsByAsgn.get(Number(a.id)) || [];
-      const annotatedSubs = perms.can_grade
-        ? rawSubs.map((s) => {
-            const subSec =
-              studentSectionById.get(Number(s.student_id)) ||
-              studentSectionByEmail.get(String(s.student_email || '').toLowerCase()) ||
-              'Sec A';
-            return {
-              ...s,
-              file_data: undefined,
-              has_native_file: Boolean(s.file_size),
-              student_section: subSec,
-              can_grade_submission: canStaffGradeTarget(perms, targetSections, subSec),
-            };
-          })
+      const annotatedSubs = effectiveCanGrade
+        ? rawSubs
+            .map((s) => {
+              const subSec =
+                studentSectionById.get(Number(s.student_id)) ||
+                studentSectionByEmail.get(String(s.student_email || '').toLowerCase()) ||
+                'Sec A';
+              return {
+                ...s,
+                file_data: undefined,
+                has_native_file: Boolean(s.file_size),
+                student_section: subSec,
+                can_grade_submission: canStaffGradeTarget(perms, targetSections, subSec),
+              };
+            })
+            .filter((s) => canStaffAccessSection(perms, s.student_section))
         : [];
 
       const rawMySub = rawSubs.find((s) => Number(s.student_id) === Number(user.id)) || null;
@@ -714,7 +769,7 @@ router.get('/classroom/offerings/:id', requireAuth, async (req, res) => {
             : [],
         my_submission: safeMySub,
         submissions: annotatedSubs,
-        submission_count: perms.can_grade ? annotatedSubs.length : undefined,
+        submission_count: effectiveCanGrade ? annotatedSubs.length : undefined,
       };
     })
     .filter((a) => (isStaff ? true : canStudentViewTargets(mySection, a.target_sections)));
@@ -726,24 +781,27 @@ router.get('/classroom/offerings/:id', requireAuth, async (req, res) => {
     },
     instructors: formattedInstructors,
     tas: formattedTas,
-    auto_share_emails: autoShareEmails,
+    auto_share_emails: isStaff ? autoShareEmails : [],
     permissions: {
       ...perms,
       is_enrolled: Boolean(myEnrollment || perms.is_instructor || perms.is_ta || perms.is_admin),
-      my_section: !isStaff && myEnrollment ? mySection : null,
+      is_preview_student: previewActive,
+      my_section: !isStaff && (myEnrollment || previewActive) ? mySection : null,
       my_attendance_pct:
-        myEnrollment?.attendance_pct !== null && myEnrollment?.attendance_pct !== undefined
+        !previewActive && myEnrollment?.attendance_pct !== null && myEnrollment?.attendance_pct !== undefined
           ? Number(myEnrollment.attendance_pct)
           : null,
-      my_enroll_source: myEnrollment?.enroll_source || null,
+      my_enroll_source: previewActive ? null : myEnrollment?.enroll_source || null,
     },
     announcements: visibleAnnouncements,
     assignments: visibleAssignments,
-    roster: perms.can_grade
-      ? enrRes.rows.map((e) => ({
-          ...e,
-          can_manage_student: canStaffAccessSection(perms, e.section || 'Sec A'),
-        }))
+    roster: effectiveCanGrade
+      ? enrRes.rows
+          .filter((e) => canStaffAccessSection(perms, e.section || 'Sec A'))
+          .map((e) => ({
+            ...e,
+            can_manage_student: canStaffAccessSection(perms, e.section || 'Sec A'),
+          }))
       : enrRes.rows.map((e) => ({
           id: e.id,
           roll_no: e.roll_no,
@@ -862,11 +920,15 @@ router.get('/classroom/offerings/:id/analytics', requireAuth, async (req, res) =
     })
     .filter((v) => v !== null && Number.isFinite(v));
 
+  const scopedAssignments = (asgnRes.rows || []).filter((a) =>
+    filterBySection ? canStudentViewTargets(sectionParam, parseSectionsList(a.target_sections, ['ALL'])) : true
+  );
+
   res.setHeader('Cache-Control', 'private, no-store');
   res.json({
     offering_id: offeringId,
     roster_size: rosterSize,
-    assignments: asgnRes.rows.map((a) => ({
+    assignments: scopedAssignments.map((a) => ({
       id: Number(a.id),
       title: a.title,
       assignment_type: a.assignment_type,
@@ -965,13 +1027,16 @@ router.post('/classroom/offerings', requireProfessorOrAdmin, async (req, res) =>
   }
 
   const { offering, autoEnrolledCount } = await withTransaction(db, async (tx) => {
-    const cRes = await tx.query(
+    let cRes = await tx.query(
       `INSERT INTO courses (code, name, department, semester, description)
        VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name, updated_at = NOW()
+       ON CONFLICT (code) DO NOTHING
        RETURNING id`,
       [code, String(course_name).trim(), prog, sem, description || `${prog} Course`]
     );
+    if (cRes.rowCount === 0) {
+      cRes = await tx.query('SELECT id FROM courses WHERE code = $1 LIMIT 1', [code]);
+    }
     const courseId = Number(cRes.rows[0].id);
 
     const offRes = await tx.query(
@@ -1148,7 +1213,7 @@ router.post('/classroom/offerings/:id/release', requireProfessorOrAdmin, async (
   }
 
   const offRes = await db.query(
-    'UPDATE course_offerings SET is_released = TRUE, updated_at = NOW() WHERE id = $1 RETURNING *',
+    `UPDATE course_offerings SET is_released = TRUE, updated_at = NOW() WHERE id = $1 RETURNING ${OFFERING_PLAIN_COLS}`,
     [offeringId]
   );
   if (offRes.rowCount === 0) {
@@ -1156,13 +1221,20 @@ router.post('/classroom/offerings/:id/release', requireProfessorOrAdmin, async (
     return;
   }
   const off = offRes.rows[0];
-  const count = await autoEnrollBatchStudents(db, offeringId, off.programme, off.semester);
+  let count = 0;
+  if (off.auto_enroll !== false) {
+    const defaultSec = deriveOfferingSections(off)[0] || 'Sec A';
+    count = await autoEnrollBatchStudents(db, offeringId, off.programme, off.semester, defaultSec);
+  }
   await invalidateCachePrefix('faculty:');
   await invalidateCachePrefix('metrics:');
   res.json({
-    message: `Course ${off.course_code} is now live! Automatically enrolled ${count} registered students.`,
+    message:
+      off.auto_enroll !== false
+        ? `Course ${off.course_code} is now live! Automatically enrolled ${count} registered students.`
+        : `Course ${off.course_code} is now live! Students can enroll via Join Code.`,
     auto_enrolled_count: count,
-    offering: off,
+    offering: formatOfferingPublicFields(off, true),
   });
 });
 
@@ -1235,16 +1307,30 @@ router.patch('/classroom/offerings/:id/me/sections', requireProfessorOrAdmin, as
     return;
   }
 
-  const instRes = await db.query(
-    'SELECT id FROM course_instructors WHERE offering_id = $1 AND professor_id = $2 LIMIT 1',
-    [offeringId, req.user.id]
-  );
+  const [instRes, perms] = await Promise.all([
+    db.query(
+      'SELECT id FROM course_instructors WHERE offering_id = $1 AND professor_id = $2 LIMIT 1',
+      [offeringId, req.user.id]
+    ),
+    getCourseStaffPermissions(db, offeringId, req.user),
+  ]);
   if (instRes.rowCount === 0 && !isFullAdminUser(req.user)) {
     res.status(403).json({ detail: 'Only professors assigned to this course can select their sections.' });
     return;
   }
 
   const parsedSections = parseSectionsList(req.body?.assigned_sections, ['ALL']);
+  if (!perms.can_manage_all_sections) {
+    if (
+      isUnrestrictedSections(parsedSections) ||
+      parsedSections.some((sec) => !canStaffAccessSection(perms, sec))
+    ) {
+      res.status(403).json({
+        detail: `Section-scoped co-instructors cannot expand beyond their assigned section(s): ${perms.assigned_sections.join(', ')}. Ask a Course Coordinator to update your scope.`,
+      });
+      return;
+    }
+  }
   if (instRes.rowCount > 0) {
     await db.query(
       'UPDATE course_instructors SET assigned_sections = $1::jsonb WHERE offering_id = $2 AND professor_id = $3',
@@ -1290,8 +1376,8 @@ router.patch('/classroom/offerings/:id/sections', requireProfessorOrAdmin, async
     return;
   }
   const perms = await getCourseStaffPermissions(db, offeringId, req.user);
-  if (!perms.can_manage_course) {
-    res.status(403).json({ detail: 'Only course instructors or admins can manage course sections.' });
+  if (!perms.can_manage_all_sections) {
+    res.status(403).json({ detail: 'Only Course Coordinators or Admins can manage course sections.' });
     return;
   }
 
@@ -1470,9 +1556,9 @@ router.patch(
       return;
     }
     const perms = await getCourseStaffPermissions(db, offeringId, req.user);
-    if (!perms.can_manage_all_sections && Number(req.user.id) !== professorId) {
+    if (!perms.can_manage_all_sections) {
       res.status(403).json({
-        detail: 'Only Course Coordinators or Admin can change another professor\'s sections.',
+        detail: 'Only Course Coordinators or Admin can update instructor sections and role labels.',
       });
       return;
     }
@@ -1579,6 +1665,16 @@ router.patch(
     );
     if (existingTa.rowCount === 0) {
       res.status(404).json({ detail: 'TA not found in this course' });
+      return;
+    }
+    const existingTaSecs = parseSectionsList(existingTa.rows[0].assigned_sections, ['ALL']);
+    if (
+      !perms.can_manage_all_sections &&
+      (isUnrestrictedSections(existingTaSecs) || existingTaSecs.some((s) => !canStaffAccessSection(perms, s)))
+    ) {
+      res.status(403).json({
+        detail: `You can only manage TAs within your assigned section(s): ${perms.assigned_sections.join(', ')}.`,
+      });
       return;
     }
 
@@ -1803,7 +1899,7 @@ router.post('/classroom/offerings/join-code', requireAuth, joinCodeLimiter, asyn
   }
 
   const offRes = await db.query(
-    'SELECT * FROM course_offerings WHERE UPPER(join_code) = $1 AND is_released = TRUE LIMIT 1',
+    `SELECT ${OFFERING_PLAIN_COLS} FROM course_offerings WHERE UPPER(join_code) = $1 AND is_released = TRUE LIMIT 1`,
     [code]
   );
   if (offRes.rowCount === 0) {
@@ -1811,58 +1907,62 @@ router.post('/classroom/offerings/join-code', requireAuth, joinCodeLimiter, asyn
     return;
   }
   const offering = offRes.rows[0];
+  const configuredSections = deriveOfferingSections(offering);
+  const rawPreferred = req.body?.preferred_section ? normalizeSectionName(req.body.preferred_section) : '';
+  const matchedPreferred = rawPreferred
+    ? configuredSections.find((s) => s.toLowerCase() === rawPreferred.toLowerCase()) ||
+      (rawPreferred !== 'ALL' ? rawPreferred : null)
+    : null;
+  const targetSection = matchedPreferred || configuredSections[0] || 'Elective';
 
   await db.query(
     `INSERT INTO course_enrollments (offering_id, student_id, roll_no, student_name, student_email, section, enroll_source, attendance_pct)
-     VALUES ($1, $2, $3, $4, $5, 'Elective', 'JOIN_CODE', NULL)
-     ON CONFLICT (offering_id, student_email) DO UPDATE SET student_id = EXCLUDED.student_id`,
-    [offering.id, req.user.id, req.user.roll_no || null, req.user.name, req.user.email]
+     VALUES ($1, $2, $3, $4, $5, $6, 'JOIN_CODE', NULL)
+     ON CONFLICT (offering_id, student_email) DO UPDATE SET
+       student_id = EXCLUDED.student_id,
+       section = COALESCE(course_enrollments.section, EXCLUDED.section)`,
+    [offering.id, req.user.id, req.user.roll_no || null, req.user.name, req.user.email, targetSection]
   );
 
   res.json({
-    message: `Enrolled in ${offering.course_code} — ${offering.course_name}`,
+    message: `Enrolled in ${offering.course_code} — ${offering.course_name} (${targetSection})`,
     offering_id: Number(offering.id),
+    section: targetSection,
   });
 });
 
 
 /**
  * POST /classroom/offerings/:id/syllabus-pdf
- * Upload or replace official Course Description / Syllabus PDF (<=10 MB)
+ * Upload or replace official Course Description / Syllabus PDF
  */
 router.post(
   '/classroom/offerings/:id/syllabus-pdf',
   requireAuth,
-  paperUpload.single('file'),
+  syllabusMemoryUpload.single('file'),
   async (req, res) => {
     const db = await getDb();
     const offeringId = parsePositiveInt(req.params.id);
     if (!offeringId) {
-      if (req.file?.path) fs.unlink(req.file.path, () => {});
       res.status(400).json({ detail: 'Invalid offering ID' });
       return;
     }
 
     const perms = await getCourseStaffPermissions(db, offeringId, req.user);
     if (!perms.can_manage_course) {
-      if (req.file?.path) fs.unlink(req.file.path, () => {});
       res.status(403).json({ detail: 'Only course instructors or IT Admin can upload the course description PDF.' });
       return;
     }
-    if (!req.file) {
+    if (!req.file || !req.file.buffer) {
       res.status(400).json({ detail: 'PDF file is required.' });
       return;
     }
 
-    const isPdf = await validateUploadedFileMagic(req.file.path, ['pdf']);
-    if (!isPdf) {
-      fs.unlink(req.file.path, () => {});
+    const pdfBuf = req.file.buffer;
+    if (pdfBuf.length < 5 || pdfBuf.subarray(0, 5).toString('ascii') !== '%PDF-') {
       res.status(400).json({ detail: 'Uploaded file header is not a valid PDF document.' });
       return;
     }
-
-    const pdfBuf = await fs.promises.readFile(req.file.path);
-    fs.unlink(req.file.path, () => {});
 
     const cleanName = safeContentDispositionFilename(
       req.file.originalname || 'Course_Description.pdf',
@@ -1892,21 +1992,21 @@ router.post(
     const cCode = offMeta?.courseCode || 'COURSE';
     const cName = offMeta?.courseName || 'Classroom';
     const appOrigin = resolveFrontendAppUrl();
-    void notifyCourseAudience({
+    await notifyCourseAudience({
       db,
       offeringId,
       targetSections: ['ALL'],
       eventType: 'SYLLABUS_UPDATED',
       title: `${cCode}: Course Description / Syllabus PDF Updated`,
       body: `${req.user.name} uploaded "${cleanName}". Open the classroom header to read it.`,
-      linkPath: `/classroom?offeringId=${offeringId}`,
+      linkPath: `/classroom/${offeringId}`,
       emailSubject: `[${cCode}] Course Syllabus PDF Updated`,
       emailHtml: renderNotificationEmailHtml({
         courseLabel: `${cCode} · ${cName}`,
         heading: 'Course Description & Syllabus Updated',
         body: `${req.user.name} uploaded a new syllabus PDF (${cleanName}) to ${cCode}.`,
         ctaLabel: 'Open Classroom',
-        ctaUrl: `${appOrigin}/classroom?offeringId=${offeringId}`,
+        ctaUrl: `${appOrigin}/classroom/${offeringId}`,
       }),
       actorUserId: req.user.id,
     });

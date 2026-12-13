@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS users (
   verified_by INTEGER,
   verified_at TIMESTAMPTZ,
   email_verified BOOLEAN DEFAULT TRUE,
+  email_otp_hash TEXT,
+  email_otp_expires_at TIMESTAMPTZ,
   is_active BOOLEAN DEFAULT TRUE,
   token_version INTEGER NOT NULL DEFAULT 1,
   last_login_at TIMESTAMPTZ,
@@ -649,3 +651,16 @@ CREATE INDEX IF NOT EXISTS idx_classroom_assignments_offering ON classroom_assig
 CREATE INDEX IF NOT EXISTS idx_assignment_submissions_assignment ON assignment_submissions(assignment_id);
 CREATE INDEX IF NOT EXISTS idx_assignment_submissions_student ON assignment_submissions(student_id);
 CREATE INDEX IF NOT EXISTS idx_assignment_submissions_email_lower ON assignment_submissions(LOWER(student_email));
+CREATE INDEX IF NOT EXISTS idx_polls_offering ON classroom_polls(offering_id);
+CREATE INDEX IF NOT EXISTS idx_office_hours_offering_ends ON office_hour_slots(offering_id, ends_at);
+CREATE INDEX IF NOT EXISTS idx_course_modules_offering_sort ON course_modules(offering_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_module_items_offering ON course_module_items(offering_id);
+CREATE INDEX IF NOT EXISTS idx_module_items_module ON course_module_items(module_id);
+CREATE INDEX IF NOT EXISTS idx_od_requests_offering_status ON od_leave_requests(offering_id, status);
+CREATE INDEX IF NOT EXISTS idx_od_requests_offering_student ON od_leave_requests(offering_id, student_id);
+CREATE INDEX IF NOT EXISTS idx_quizzes_offering ON classroom_quizzes(offering_id);
+CREATE INDEX IF NOT EXISTS idx_submission_versions_sub ON submission_versions(submission_id);
+CREATE INDEX IF NOT EXISTS idx_submission_messages_sub ON submission_messages(submission_id);
+CREATE INDEX IF NOT EXISTS idx_group_members_student ON assignment_group_members(student_id);
+CREATE INDEX IF NOT EXISTS idx_attendance_records_student ON attendance_records(student_id);
+CREATE INDEX IF NOT EXISTS idx_enrollments_offering_email_lower ON course_enrollments(offering_id, LOWER(student_email));

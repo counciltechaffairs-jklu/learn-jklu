@@ -158,6 +158,10 @@ export interface ClassroomModalsProps {
     due_at: string;
     max_marks: string;
     allow_late: boolean;
+    topic_module: string;
+    late_penalty_pct_per_day: string;
+    grace_minutes: string;
+    target_sections: string[];
   };
   setEditAsgnForm: React.Dispatch<
     React.SetStateAction<{
@@ -166,6 +170,10 @@ export interface ClassroomModalsProps {
       due_at: string;
       max_marks: string;
       allow_late: boolean;
+      topic_module: string;
+      late_penalty_pct_per_day: string;
+      grace_minutes: string;
+      target_sections: string[];
     }>
   >;
   savingAsgnEdit: boolean;
@@ -293,7 +301,7 @@ export const ClassroomModals: React.FC<ClassroomModalsProps> = ({
               </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#FAF9F6] dark:bg-white/5 border border-[#E5E2DC]/70 dark:border-white/10 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#FAF9F6] dark:bg-white/5 border border-[#E5E2DC]/70 dark:border-white/10 text-xs">
               <button
                 type="button"
                 onClick={() => setSubmitMode('NATIVE_UPLOAD')}
@@ -336,8 +344,11 @@ export const ClassroomModals: React.FC<ClassroomModalsProps> = ({
               {submitMode === 'NATIVE_UPLOAD' ? (
                 <div className="space-y-2">
                   <label className="font-medium block">
-                    Upload PDF / ZIP / DOCX / Code File (max 25 MB) *
+                    Upload PDF / ZIP / DOCX / Code File (max 4 MB cloud / 25 MB local) *
                   </label>
+                  <p className="text-[11px] text-[#5C5B57] dark:text-[#94938E]">
+                    For files larger than 4 MB on cloud hosting, please upload to Google Drive and submit the share link under &ldquo;Direct Link&rdquo;.
+                  </p>
                   <div
                     onClick={() => fileInputRef.current?.click()}
                     className="border-2 border-dashed border-[#896ABD]/40 hover:border-[#E04F33] rounded-xl p-5 text-center cursor-pointer bg-[#FAF9F6] space-y-1"
@@ -352,7 +363,16 @@ export const ClassroomModals: React.FC<ClassroomModalsProps> = ({
                       ref={fileInputRef}
                       type="file"
                       accept=".pdf,.zip,.docx,.doc,.png,.jpg,.jpeg,.txt,.py,.cpp,.c,.ipynb,.csv"
-                      onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] || null;
+                        if (file && file.size > 25 * 1024 * 1024) {
+                          e.target.value = '';
+                          setSelectedFile(null);
+                          alert('File exceeds the 25 MB maximum upload limit.');
+                          return;
+                        }
+                        setSelectedFile(file);
+                      }}
                       className="hidden"
                     />
                   </div>
@@ -612,7 +632,7 @@ export const ClassroomModals: React.FC<ClassroomModalsProps> = ({
                     <span>Publish Marks Immediately</span>
                   </label>
                 </div>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   {asgnForm.is_group_assignment && (
                     <div>
                       <label className="text-[11px] text-[#5C5B57] block mb-0.5">Max Group Size</label>
@@ -1242,6 +1262,95 @@ export const ClassroomModals: React.FC<ClassroomModalsProps> = ({
                     }
                     className={inputSurface}
                   />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="font-medium block mb-1">Topic / Module</label>
+                  <input
+                    type="text"
+                    value={editAsgnForm.topic_module}
+                    onChange={(e) =>
+                      setEditAsgnForm({ ...editAsgnForm, topic_module: e.target.value })
+                    }
+                    placeholder="e.g. Unit 3: Graphs"
+                    className={inputSurface}
+                  />
+                </div>
+                <div>
+                  <label className="font-medium block mb-1">Late Penalty (%/day)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={editAsgnForm.late_penalty_pct_per_day}
+                    onChange={(e) =>
+                      setEditAsgnForm({
+                        ...editAsgnForm,
+                        late_penalty_pct_per_day: e.target.value,
+                      })
+                    }
+                    className={inputSurface}
+                  />
+                </div>
+                <div>
+                  <label className="font-medium block mb-1">Grace Window (min)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1440}
+                    value={editAsgnForm.grace_minutes}
+                    onChange={(e) =>
+                      setEditAsgnForm({ ...editAsgnForm, grace_minutes: e.target.value })
+                    }
+                    className={inputSurface}
+                  />
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="font-medium block">Target Section(s)</label>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditAsgnForm((prev) => ({ ...prev, target_sections: ['ALL'] }))
+                    }
+                    className={`px-2.5 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border ${
+                      editAsgnForm.target_sections.some((s) => s.toUpperCase() === 'ALL')
+                        ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
+                        : 'bg-[#FAF9F6] text-[#353430] border-[#DDD8CE]'
+                    }`}
+                  >
+                    All Sections
+                  </button>
+                  {(isUnrestrictedStaff ? offeringSectionsList : myAssignedSections)
+                    .filter((s) => s.toUpperCase() !== 'ALL')
+                    .map((sec) => {
+                      const active =
+                        !editAsgnForm.target_sections.some((s) => s.toUpperCase() === 'ALL') &&
+                        editAsgnForm.target_sections.some(
+                          (s) => s.toLowerCase() === sec.toLowerCase()
+                        );
+                      return (
+                        <button
+                          key={`edit-asgn-sec-${sec}`}
+                          type="button"
+                          onClick={() =>
+                            setEditAsgnForm((prev) => ({
+                              ...prev,
+                              target_sections: toggleTargetChip(prev.target_sections, sec),
+                            }))
+                          }
+                          className={`px-2.5 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border ${
+                            active
+                              ? 'bg-[#E04F33] text-white border-[#E04F33]'
+                              : 'bg-[#FAF9F6] text-[#353430] border-[#DDD8CE]'
+                          }`}
+                        >
+                          {sec}
+                        </button>
+                      );
+                    })}
                 </div>
               </div>
               <label className="flex items-center gap-2 pt-1 cursor-pointer">

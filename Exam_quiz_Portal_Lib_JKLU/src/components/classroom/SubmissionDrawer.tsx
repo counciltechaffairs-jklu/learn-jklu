@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Clock, ExternalLink, FileText, History, ShieldAlert, X } from 'lucide-react';
 import { classroomApi } from '@/utils/classroomApi';
 import { formatLateDuration } from '@/utils/formatters';
+import { safeExternalUrl } from '@/utils/safeUrl';
 import { SubmissionPrivateChat } from '@/components/classroom/CommunicationExtras';
 
 
@@ -131,7 +132,7 @@ export const SubmissionDrawer: React.FC<SubmissionDrawerProps> = ({
 
   return (
     <div className="modal-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-3 sm:p-6">
-      <div className="modal-panel-enter w-full max-w-6xl h-[88vh] rounded-2xl bg-white border border-[#DDD8CE] shadow-[var(--shadow-elevated)] overflow-hidden flex flex-col text-xs">
+      <div className="modal-panel-enter w-full max-w-6xl max-h-[88vh] lg:h-[88vh] rounded-2xl bg-white border border-[#DDD8CE] shadow-[var(--shadow-elevated)] overflow-y-auto lg:overflow-hidden flex flex-col text-xs">
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-[#E5E2DC] bg-[#FAF9F6] flex items-center justify-between gap-3">
           <div className="min-w-0">
@@ -155,9 +156,13 @@ export const SubmissionDrawer: React.FC<SubmissionDrawerProps> = ({
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {(nativeBlobUrl || submission.submission_url) && (
+            {(nativeBlobUrl ||
+              (safeExternalUrl(submission.submission_url) &&
+                submission.upload_mode !== 'NATIVE_UPLOAD' &&
+                !submission.has_native_file &&
+                !String(submission.submission_url).includes('/classroom/submissions/'))) && (
               <a
-                href={nativeBlobUrl || submission.submission_url}
+                href={nativeBlobUrl || safeExternalUrl(submission.submission_url) || '#'}
                 target="_blank"
                 rel="noopener noreferrer"
                 download={nativeBlobUrl ? submission.file_name || 'submission' : undefined}
@@ -173,7 +178,7 @@ export const SubmissionDrawer: React.FC<SubmissionDrawerProps> = ({
         </div>
 
         {/* Side-by-Side Split Body */}
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12">
+        <div className="flex-1 lg:min-h-0 grid grid-cols-1 lg:grid-cols-12">
           {/* Left Document Viewer & Version History */}
           <div className="lg:col-span-7 border-b lg:border-b-0 lg:border-r border-[#E5E2DC] bg-[#FAF9F6] flex flex-col min-h-[260px]">
             {isNativeImage && nativeBlobUrl ? (
@@ -201,9 +206,9 @@ export const SubmissionDrawer: React.FC<SubmissionDrawerProps> = ({
                     {submission.submission_notes}
                   </p>
                 )}
-                {(nativeBlobUrl || submission.submission_url) && (
+                {(nativeBlobUrl || safeExternalUrl(submission.submission_url)) && (
                   <a
-                    href={nativeBlobUrl || submission.submission_url}
+                    href={nativeBlobUrl || safeExternalUrl(submission.submission_url) || '#'}
                     target="_blank"
                     rel="noopener noreferrer"
                     download={nativeBlobUrl ? submission.file_name || 'submission' : undefined}
@@ -221,23 +226,52 @@ export const SubmissionDrawer: React.FC<SubmissionDrawerProps> = ({
                 <span className="font-mono-tabular font-semibold text-[11px] shrink-0">
                   Versions:
                 </span>
-                {versions.map((v) => (
-                  <a
-                    key={v.id}
-                    href={v.submission_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-2 py-0.5 rounded bg-[#FAF9F6] border border-[#DDD8CE] hover:border-[#896ABD] font-mono-tabular text-[10px] shrink-0"
-                  >
-                    v{v.version_no} ({new Date(v.created_at).toLocaleDateString()})
-                  </a>
-                ))}
+                {versions.map((v) => {
+                  const isNativeVer =
+                    submission.upload_mode === 'NATIVE_UPLOAD' ||
+                    submission.has_native_file ||
+                    String(v.submission_url || '').includes('/classroom/submissions/');
+                  if (isNativeVer) {
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const blob = await classroomApi.getSubmissionFileBlob(submission.id);
+                            const url = URL.createObjectURL(blob);
+                            window.open(url, '_blank', 'noopener,noreferrer');
+                            setTimeout(() => URL.revokeObjectURL(url), 60000);
+                          } catch (err: any) {
+                            onToast(err?.response?.data?.detail || 'Could not load uploaded file', 'error');
+                          }
+                        }}
+                        className="px-2 py-0.5 rounded bg-[#FAF9F6] border border-[#DDD8CE] hover:border-[#896ABD] font-mono-tabular text-[10px] shrink-0"
+                      >
+                        v{v.version_no} ({new Date(v.created_at).toLocaleDateString()})
+                      </button>
+                    );
+                  }
+                  const safeVerUrl = safeExternalUrl(v.submission_url);
+                  if (!safeVerUrl) return null;
+                  return (
+                    <a
+                      key={v.id}
+                      href={safeVerUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2 py-0.5 rounded bg-[#FAF9F6] border border-[#DDD8CE] hover:border-[#896ABD] font-mono-tabular text-[10px] shrink-0"
+                    >
+                      v{v.version_no} ({new Date(v.created_at).toLocaleDateString()})
+                    </a>
+                  );
+                })}
               </div>
             )}
           </div>
 
           {/* Right Grading Panel + Rubric + Private Thread */}
-          <div className="lg:col-span-5 p-5 overflow-y-auto space-y-4">
+          <div className="lg:col-span-5 p-5 lg:overflow-y-auto space-y-4">
             {canGrade && similarityInfo && (
               <div
                 className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-2 ${

@@ -2,6 +2,7 @@ import { getDb, getLocalPastpaperCatalog } from '../config/db.js';
 import { getOrSetCache, invalidateCachePrefix } from '../config/cache.js';
 import { parsePositiveInt } from '../config/env.js';
 import { requireAuth, requirePaperAdmin, requireFullAdmin } from '../middleware/auth.js';
+import { profileWriteLimiter } from '../middleware/rateLimiters.js';
 import { createAsyncRouter } from '../utils/routerHelper.js';
 import { writeAuditLog } from '../utils/security.js';
 
@@ -16,7 +17,8 @@ router.get('/', async (_req, res) => {
        FROM courses c
        LEFT JOIN papers p ON p.course_id = c.id
        GROUP BY c.id
-       ORDER BY c.code ASC`
+       ORDER BY c.code ASC
+       LIMIT 1000`
     );
     if (result.rowCount > 0) return result.rows;
     return getLocalPastpaperCatalog().courses;
@@ -65,7 +67,7 @@ router.post('/', requirePaperAdmin, async (req, res) => {
   res.json(inserted.rows[0]);
 });
 
-router.post('/check-or-create', requireAuth, async (req, res) => {
+router.post('/check-or-create', requireAuth, profileWriteLimiter, async (req, res) => {
   if (!req.user.id_verified && !req.user.is_admin && !req.user.admin_role) {
     res.status(403).json({ detail: 'ID verification required to create courses' });
     return;
@@ -73,9 +75,9 @@ router.post('/check-or-create', requireAuth, async (req, res) => {
   const code = String(req.query.code || req.body.code || '')
     .trim()
     .toUpperCase();
-  const name = String(req.query.name || req.body.name || code).trim();
-  if (!code) {
-    res.status(400).json({ detail: 'Course code is required' });
+  const name = String(req.query.name || req.body.name || code).trim().slice(0, 120);
+  if (!code || !/^[A-Z]{2,6}\d{3,4}[A-Z]?$/.test(code)) {
+    res.status(400).json({ detail: 'Invalid course code format (expected e.g. CS1101 or MAT201).' });
     return;
   }
   const db = await getDb();

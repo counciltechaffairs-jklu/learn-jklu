@@ -16,6 +16,7 @@ import {
 import {
   notifyCourseAudience,
   notifyCourseInstructors,
+  notifyUser,
   renderNotificationEmailHtml,
   resolveFrontendAppUrl,
 } from '../utils/emailService.js';
@@ -105,21 +106,21 @@ router.post('/classroom/offerings/:id/announcements', requireAuth, async (req, r
     const appOrigin = resolveFrontendAppUrl();
     const heading = title ? String(title).trim() : `${cCode} Classroom Announcement`;
     const bodyText = String(content).trim();
-    void notifyCourseAudience({
+    await notifyCourseAudience({
       db,
       offeringId,
       targetSections: targetRes.sections,
       eventType: 'ANNOUNCEMENT',
       title: `${cCode}: ${heading}`,
       body: `${req.user.name}: ${bodyText.slice(0, 240)}`,
-      linkPath: `/classroom?offeringId=${offeringId}`,
+      linkPath: `/classroom/${offeringId}?tab=stream`,
       emailSubject: `[${cCode}] ${heading}`,
       emailHtml: renderNotificationEmailHtml({
         courseLabel: `${cCode} · ${cName}`,
         heading,
         body: `Posted by ${req.user.name} (${roleLabel}):\n\n${bodyText}`,
         ctaLabel: 'Open Classroom Stream',
-        ctaUrl: `${appOrigin}/classroom?offeringId=${offeringId}`,
+        ctaUrl: `${appOrigin}/classroom/${offeringId}?tab=stream`,
       }),
       actorUserId: req.user.id,
     });
@@ -156,7 +157,7 @@ router.patch('/classroom/announcements/:id', requireAuth, async (req, res) => {
   const perms = await getCourseStaffPermissions(db, Number(ann.offering_id), req.user);
   if (
     (!perms.can_announce && !perms.can_manage_course) ||
-    !canStaffMutateItem(perms, ann.target_sections, ann.author_id, req.user.id)
+    !canStaffMutateItem(perms, ann.target_sections, ann.author_id, req.user.id, 'announce')
   ) {
     res.status(403).json({
       detail: 'Read-only: you can view other sections, but only edit content in your assigned section(s) or your own shared posts.',
@@ -229,7 +230,7 @@ router.delete('/classroom/announcements/:id', requireAuth, async (req, res) => {
   const perms = await getCourseStaffPermissions(db, offeringId, req.user);
   if (
     (!perms.can_announce && !perms.can_manage_course) ||
-    !canStaffMutateItem(perms, ann.target_sections, ann.author_id, req.user.id)
+    !canStaffMutateItem(perms, ann.target_sections, ann.author_id, req.user.id, 'announce')
   ) {
     res.status(403).json({
       detail: 'Read-only: you can view other sections, but only delete content in your assigned section(s) or your own shared posts.',
@@ -267,7 +268,7 @@ router.post('/classroom/announcements/:id/comments', requireAuth, async (req, re
   }
 
   const annRes = await db.query(
-    'SELECT offering_id, allow_comments, target_sections FROM classroom_announcements WHERE id = $1 LIMIT 1',
+    'SELECT offering_id, allow_comments, target_sections, author_id, title FROM classroom_announcements WHERE id = $1 LIMIT 1',
     [announcementId]
   );
   if (annRes.rowCount === 0) {
@@ -318,15 +319,49 @@ router.post('/classroom/announcements/:id/comments', requireAuth, async (req, re
   );
 
   // Notify course instructors on student doubt, or notify commenters when faculty replies
+  const offMeta = await getOfferingCourseMeta(db, offeringId);
+  const cCode = offMeta?.courseCode || 'COURSE';
   if (!isStaff) {
-    void notifyCourseInstructors({
+    await notifyCourseInstructors({
       db,
       offeringId,
+      section: enrollment?.section || undefined,
       type: 'COMMENT_DOUBT',
-      title: `New doubt from ${req.user.name}`,
+      title: `${cCode}: New doubt from ${req.user.name}`,
       body: String(content).trim().slice(0, 200),
-      linkPath: `/classroom?offeringId=${offeringId}`,
+      linkPath: `/classroom/${offeringId}?tab=stream`,
+      emailSubject: `[${cCode}] Student doubt on "${ann.title || 'Stream post'}"`,
     });
+  } else {
+    const prevCommenters = await db.query(
+      `SELECT DISTINCT cc.author_id, u.email
+       FROM classroom_comments cc
+       JOIN users u ON u.id = cc.author_id
+       WHERE cc.announcement_id = $1 AND cc.author_id IS NOT NULL AND cc.author_id <> $2`,
+      [announcementId, req.user.id]
+    );
+    const recipientIds = new Set();
+    if (ann.author_id && Number(ann.author_id) !== Number(req.user.id)) {
+      recipientIds.add(Number(ann.author_id));
+    }
+    const recipients = [...prevCommenters.rows.map((r) => ({ userId: Number(r.author_id), email: r.email }))];
+    for (const uid of recipientIds) {
+      if (!recipients.some((r) => r.userId === uid)) {
+        recipients.push({ userId: uid, email: null });
+      }
+    }
+    for (const rec of recipients) {
+      await notifyUser({
+        db,
+        userId: rec.userId,
+        email: rec.email || undefined,
+        offeringId,
+        type: 'COMMENT_REPLY',
+        title: `${cCode}: ${req.user.name} replied on "${ann.title || 'Stream post'}"`,
+        body: String(content).trim().slice(0, 200),
+        linkPath: `/classroom/${offeringId}?tab=stream`,
+      });
+    }
   }
 
   res.status(201).json({
@@ -382,7 +417,7 @@ router.patch('/classroom/comments/:id/verify', requireAuth, async (req, res) => 
   }
 
   const lookup = await db.query(
-    `SELECT ca.offering_id, ca.target_sections
+    `SELECT ca.offering_id, ca.target_sections, ca.title, cc.author_id
      FROM classroom_comments cc
      JOIN classroom_announcements ca ON ca.id = cc.announcement_id
      WHERE cc.id = $1 LIMIT 1`,
@@ -409,7 +444,21 @@ router.patch('/classroom/comments/:id/verify', requireAuth, async (req, res) => 
      RETURNING *`,
     [commentId]
   );
-  res.json({ comment: upd.rows[0] });
+  const updatedComment = upd.rows[0];
+  if (updatedComment?.is_verified_ans && row.author_id && Number(row.author_id) !== Number(req.user.id)) {
+    const offMeta = await getOfferingCourseMeta(db, offeringId);
+    const cCode = offMeta?.courseCode || 'COURSE';
+    await notifyUser({
+      db,
+      offeringId,
+      userId: Number(row.author_id),
+      type: 'COMMENT_VERIFIED',
+      title: `${cCode}: Your answer was verified`,
+      body: `${req.user.name} marked your reply on "${row.title || 'Course Stream'}" as a Verified Answer.`,
+      linkPath: `/classroom/${offeringId}?tab=stream`,
+    });
+  }
+  res.json({ comment: updatedComment });
 });
 
 export default router;

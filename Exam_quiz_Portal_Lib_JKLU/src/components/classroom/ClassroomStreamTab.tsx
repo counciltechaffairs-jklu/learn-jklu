@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
@@ -27,10 +27,12 @@ import {
 } from '@/utils/googleDriveSubmit';
 import { formatTargetSectionsLabel } from '@/utils/formatters';
 import { safeExternalUrl } from '@/utils/safeUrl';
+import { classroomApi } from '@/utils/classroomApi';
 import {
   AddToCalendarButton,
   AnnouncementSeenByChip,
   GoogleCalendarSyncBar,
+  OfficeHoursSection,
   StreamPollsSection,
 } from '@/components/classroom/CommunicationExtras';
 import type {
@@ -107,6 +109,10 @@ export interface ClassroomStreamTabProps {
       due_at: string;
       max_marks: string;
       allow_late: boolean;
+      topic_module: string;
+      late_penalty_pct_per_day: string;
+      grace_minutes: string;
+      target_sections: string[];
     }>
   >;
   showToast: (text: string, type?: 'success' | 'error') => void;
@@ -172,6 +178,33 @@ export const ClassroomStreamTab: React.FC<ClassroomStreamTabProps> = ({
   setEditAsgnForm,
   showToast,
 }) => {
+  const [seenCounts, setSeenCounts] = useState<Record<number, number>>({});
+  const annIdsKey = (workspace.announcements || [])
+    .map((a: any) => Number(a.id))
+    .filter(Boolean)
+    .join(',');
+
+  useEffect(() => {
+    if (!off?.id || !annIdsKey) return;
+    const ids = annIdsKey
+      .split(',')
+      .map((x) => Number(x))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (ids.length === 0) return;
+    let cancelled = false;
+    classroomApi
+      .markAnnouncementsSeenBulk(Number(off.id), ids)
+      .then((res) => {
+        if (!cancelled && res?.counts) {
+          setSeenCounts((prev) => ({ ...prev, ...res.counts }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [off?.id, annIdsKey]);
+
   return (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 {/* Left Sidebar: Clean Flat Course Team Card (Zero time/hours strings) */}
@@ -403,6 +436,13 @@ export const ClassroomStreamTab: React.FC<ClassroomStreamTabProps> = ({
                     allowedSections={isUnrestrictedStaff ? offeringSectionsList : myAssignedSections}
                     isUnrestricted={isUnrestrictedStaff}
                     sectionViewFilter={sectionViewFilter}
+                    previewSection={studentPreviewSection}
+                    onToast={showToast}
+                  />
+                  <OfficeHoursSection
+                    offeringId={Number(off.id)}
+                    isStaff={Boolean(perms.is_instructor || perms.is_admin || perms.is_ta)}
+                    previewSection={studentPreviewSection}
                     onToast={showToast}
                   />
 
@@ -918,15 +958,31 @@ export const ClassroomStreamTab: React.FC<ClassroomStreamTabProps> = ({
                                             <button
                                               type="button"
                                               onClick={() => {
+                                                let localDue = '';
+                                                if (asgn.due_at) {
+                                                  const d = new Date(asgn.due_at);
+                                                  if (!Number.isNaN(d.getTime())) {
+                                                    const pad = (n: number) => String(n).padStart(2, '0');
+                                                    localDue = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+                                                  }
+                                                }
                                                 setEditingAsgn(asgn);
                                                 setEditAsgnForm({
                                                   title: asgn.title || '',
                                                   description: asgn.description || '',
-                                                  due_at: asgn.due_at
-                                                    ? new Date(asgn.due_at).toISOString().slice(0, 16)
-                                                    : '',
+                                                  due_at: localDue,
                                                   max_marks: String(asgn.max_marks ?? 100),
                                                   allow_late: asgn.allow_late !== false,
+                                                  topic_module: asgn.topic_module || '',
+                                                  late_penalty_pct_per_day: String(
+                                                    asgn.late_penalty_pct_per_day ?? 0
+                                                  ),
+                                                  grace_minutes: String(asgn.grace_minutes ?? 0),
+                                                  target_sections:
+                                                    Array.isArray(asgn.target_sections) &&
+                                                    asgn.target_sections.length > 0
+                                                      ? asgn.target_sections
+                                                      : ['ALL'],
                                                 });
                                               }}
                                               className="px-2.5 py-1.5 rounded-lg border border-[#E5E2DC] text-xs font-medium text-[#353430] hover:border-[#896ABD] inline-flex items-center gap-1"
@@ -966,11 +1022,18 @@ export const ClassroomStreamTab: React.FC<ClassroomStreamTabProps> = ({
                                 className={`${cardSurface} overflow-hidden transition-colors hover:border-[#896ABD]/55`}
                               >
                                 {/* Click-to-Expand Announcement Header */}
-                                <button
-                                  type="button"
+                                <div
+                                  role="button"
+                                  tabIndex={0}
                                   aria-expanded={isOpen}
                                   onClick={() => toggleStreamExpand(entry.streamKey)}
-                                  className="w-full px-5 py-4 flex items-center justify-between gap-4 text-left hover:bg-[#FAF9F6]/80 transition-colors"
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      toggleStreamExpand(entry.streamKey);
+                                    }
+                                  }}
+                                  className="w-full px-5 py-4 flex items-center justify-between gap-4 text-left hover:bg-[#FAF9F6]/80 transition-colors cursor-pointer"
                                 >
                                   <div className="flex items-start gap-3 min-w-0 flex-1">
                                     <div className="w-9 h-9 rounded-xl bg-[#896ABD]/12 text-[#5B3B96] flex items-center justify-center shrink-0 mt-0.5">
@@ -1037,8 +1100,11 @@ export const ClassroomStreamTab: React.FC<ClassroomStreamTabProps> = ({
                                         </span>
                                         <AnnouncementSeenByChip
                                           announcementId={ann.id}
+                                          skipAutoMark
+                                          initialSeenCount={seenCounts[Number(ann.id)]}
                                           isStaff={Boolean(
-                                            perms.is_instructor || perms.is_admin || perms.is_ta
+                                            (perms.is_instructor || perms.is_admin || perms.is_ta) &&
+                                              !studentPreviewSection
                                           )}
                                         />
                                       </div>
@@ -1065,7 +1131,7 @@ export const ClassroomStreamTab: React.FC<ClassroomStreamTabProps> = ({
                                       )}
                                     </span>
                                   </div>
-                                </button>
+                                </div>
 
                                 {/* Expanded Full Post, Attachments, Staff Controls & Comments */}
                                 {isOpen && (

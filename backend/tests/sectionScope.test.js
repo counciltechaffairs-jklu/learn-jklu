@@ -67,10 +67,26 @@ describe('sectionScope utilities', () => {
     assert.equal(canStaffModerateComments(secAPerm, ['ALL']), true);
     assert.equal(canStaffModerateComments(secAPerm, ['Sec B']), false);
 
-    // Grading shared (ALL) assignments vs section-specific assignments
-    assert.equal(canStaffGradeTarget(secAPerm, ['ALL'], 'Sec B'), true);
+    // Grading shared (ALL) assignments vs section-specific assignments:
+    // Sec A staff must only grade Sec A students even when target is ['ALL']
+    assert.equal(canStaffGradeTarget(secAPerm, ['ALL'], 'Sec A'), true);
+    assert.equal(canStaffGradeTarget(secAPerm, ['ALL'], 'Sec B'), false);
     assert.equal(canStaffGradeTarget(secAPerm, ['Sec B'], 'Sec B'), false);
     assert.equal(canStaffGradeTarget({ ...secAPerm, can_grade: false }, ['ALL'], 'Sec A'), false);
+
+    // Read-only TA (even with ['ALL'] sections) must not mutate items when capability is required
+    const readOnlyTa = {
+      is_admin: false,
+      assigned_sections: ['ALL'],
+      can_manage_course: false,
+      can_announce: false,
+      can_grade: false,
+    };
+    assert.equal(canStaffMutateItem(readOnlyTa, ['ALL'], 10, 10, 'manage'), false);
+    assert.equal(canStaffMutateItem(readOnlyTa, ['ALL'], 10, 10, 'announce'), false);
+    assert.equal(canStaffMutateItem(readOnlyTa, ['ALL'], 10, 10, 'grade'), false);
+    assert.equal(canStaffMutateItem({ ...readOnlyTa, assigned_sections: ['Sec A'] }, ['Sec A'], 10, 10, 'announce'), false);
+    assert.equal(canStaffMutateItem({ ...readOnlyTa, can_grade: true }, ['ALL'], 10, 10, 'grade'), true);
   });
 
   it('controls student visibility by section targets', () => {

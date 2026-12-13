@@ -191,50 +191,35 @@ const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     // Cleanup previous blob URL if exists
     cleanupBlobUrl();
     
-    // Create blob URL from download endpoint for PDF preview
+    // Create blob URL from download endpoint for PDF preview via unified Axios client
     const loadPdfPreview = async () => {
       try {
-        const authToken = token || localStorage.getItem('token') || '';
-
-        const response = await fetch(
-          getPreviewUrl(paperId),
-          {
-            headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
-            signal // Add abort signal
-          }
-        );
+        const response = await API.client.get(`/papers/${paperId}/preview`, {
+          responseType: 'blob',
+          signal,
+          ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
+        });
 
         if (signal.aborted) {
-          return; // Request was cancelled
+          return;
         }
 
-        if (!response.ok) {
-          const errorData = await response.json().catch(() => ({ detail: 'Failed to load PDF' }));
-          const errorMsg = errorData.detail || `Failed to load PDF (${response.status})`;
-          setErrorMessage(errorMsg);
-          throw new Error(errorMsg);
-        }
-
-        const blob = await response.blob();
-        
-        if (signal.aborted) {
-          return; // Request was cancelled after blob received
-        }
-
-        // Create blob URL
+        const blob = response.data as Blob;
         const blobUrl = window.URL.createObjectURL(blob);
         pdfUrlRef.current = blobUrl;
         setPdfUrl(blobUrl);
         setPreviewLoading(false);
       } catch (error: any) {
-        if (error.name === 'AbortError') {
-          // Request was cancelled, don't show error
+        if (error?.name === 'AbortError' || error?.code === 'ERR_CANCELED') {
           return;
         }
         console.error('PDF preview error:', error);
         setPreviewError(true);
         setPreviewLoading(false);
-        const errorMsg = error?.message || 'Failed to load PDF preview. Please download to view.';
+        const errorMsg =
+          error?.response?.data?.detail ||
+          error?.message ||
+          'Failed to load PDF preview. Please download to view.';
         setErrorMessage(errorMsg);
         showToast(errorMsg, 'error');
       }

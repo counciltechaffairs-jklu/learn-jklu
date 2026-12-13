@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Link, useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   BookOpen,
@@ -33,6 +33,7 @@ import {
 import { useAuth } from '@/contexts/AuthContext';
 import { ScrollProgressBar, EASE_OUT } from '@/components/animations/MotionPrimitives';
 import GlobalNavbar from '@/components/layout/GlobalNavbar';
+import CinematicPageBanner from '@/components/layout/CinematicPageBanner';
 import Footer from '@/components/layout/Footer';
 import { ProgressRing } from '@/components/viz/ProgressRing';
 import { Sparkline } from '@/components/viz/Sparkline';
@@ -71,6 +72,7 @@ const inputSurface =
 const ClassroomPage: React.FC = () => {
   const { offeringId } = useParams<{ offeringId?: string }>();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { user } = useAuth();
 
   const [offerings, setOfferings] = useState<any[]>([]);
@@ -186,6 +188,10 @@ const ClassroomPage: React.FC = () => {
     due_at: '',
     max_marks: '100',
     allow_late: true,
+    topic_module: '',
+    late_penalty_pct_per_day: '0',
+    grace_minutes: '0',
+    target_sections: ['ALL'] as string[],
   });
   const [savingAsgnEdit, setSavingAsgnEdit] = useState(false);
   const [showReleaseModal, setShowReleaseModal] = useState(false);
@@ -278,13 +284,19 @@ const ClassroomPage: React.FC = () => {
       });
   };
 
-  const loadWorkspace = async (id: number, { forceSilent = false }: { forceSilent?: boolean } = {}) => {
+  const loadWorkspace = async (
+    id: number,
+    {
+      forceSilent = false,
+      previewSection = studentPreviewSection,
+    }: { forceSilent?: boolean; previewSection?: string | null } = {}
+  ) => {
     workspaceAbortRef.current?.abort();
     const controller = new AbortController();
     workspaceAbortRef.current = controller;
     const seq = ++workspaceSeqRef.current;
 
-    const cached = workspaceCacheRef.current.get(id);
+    const cached = !previewSection ? workspaceCacheRef.current.get(id) : null;
     if (cached) {
       setWorkspace(cached);
       setWorkspaceLoading(false);
@@ -299,13 +311,16 @@ const ClassroomPage: React.FC = () => {
     try {
       const wsData = await classroomApi.getWorkspace(id, {
         signal: controller.signal,
+        previewSection,
       });
       if (seq !== workspaceSeqRef.current) return;
-      workspaceCacheRef.current.set(id, wsData);
+      if (!previewSection) {
+        workspaceCacheRef.current.set(id, wsData);
+      }
       setWorkspaceAccessError(null);
       setWorkspace(wsData);
       const p = wsData?.permissions;
-      if (p?.can_grade || p?.can_manage_course) {
+      if (!previewSection && (p?.can_grade || p?.can_manage_course)) {
         classroomApi
           .getAnalytics(id)
           .then((aData) => {
@@ -317,6 +332,8 @@ const ClassroomPage: React.FC = () => {
             }
           })
           .catch(() => {});
+      } else if (previewSection) {
+        setAnalytics(null);
       }
     } catch (err: any) {
       if (controller.signal.aborted || seq !== workspaceSeqRef.current) return;
@@ -344,8 +361,40 @@ const ClassroomPage: React.FC = () => {
     loadOfferingsList();
   }, [user?.id]);
 
+  const prevOfferingIdRef = useRef<string | undefined>(offeringId);
+
+  // Sync deep-link ?offeringId=... and ?tab=... query parameters cleanly
+  useEffect(() => {
+    const validTabs = new Set([
+      'stream',
+      'classwork',
+      'materials',
+      'quizzes',
+      'attendance',
+      'people',
+      'tcs_gradebook',
+    ]);
+    const qOfferingId = searchParams.get('offeringId');
+    const qTab = searchParams.get('tab');
+    if (qOfferingId && !offeringId) {
+      const targetTab = qTab && validTabs.has(qTab) ? `?tab=${qTab}` : '';
+      navigate(`/classroom/${qOfferingId}${targetTab}`, { replace: true });
+      return;
+    }
+    if (qTab && validTabs.has(qTab)) {
+      setActiveTab(qTab as any);
+    }
+  }, [offeringId, searchParams, navigate]);
+
   // Switch between Home Hub (0 ms) and Course Workspace (0 ms when cached/prefetched)
   useEffect(() => {
+    if (prevOfferingIdRef.current !== offeringId) {
+      prevOfferingIdRef.current = offeringId;
+      if (studentPreviewSection) {
+        setStudentPreviewSection(null);
+        return;
+      }
+    }
     if (!user) return;
     if (!offeringId) {
       workspaceAbortRef.current?.abort();
@@ -358,11 +407,11 @@ const ClassroomPage: React.FC = () => {
     const targetId = Number(offeringId);
     if (!Number.isFinite(targetId) || targetId <= 0) return;
     setActiveId(targetId);
-    loadWorkspace(targetId);
+    loadWorkspace(targetId, { previewSection: studentPreviewSection });
     return () => {
       workspaceAbortRef.current?.abort();
     };
-  }, [offeringId, user?.id]);
+  }, [offeringId, user?.id, studentPreviewSection]);
 
   const openBannerModal = (targetOffering: any) => {
     if (!targetOffering) return;
@@ -417,10 +466,20 @@ const ClassroomPage: React.FC = () => {
     }
   };
 
-  const handleSelectOffering = (id: number, initialTab: 'stream' | 'classwork' = 'stream') => {
+  const handleSelectOffering = (
+    id: number,
+    initialTab:
+      | 'stream'
+      | 'classwork'
+      | 'materials'
+      | 'quizzes'
+      | 'attendance'
+      | 'people'
+      | 'tcs_gradebook' = 'stream'
+  ) => {
     setActiveTab(initialTab);
     setActiveId(id);
-    navigate(`/classroom/${id}`);
+    navigate(`/classroom/${id}${initialTab !== 'stream' ? `?tab=${initialTab}` : ''}`);
   };
 
   const handleGoClassroomHome = (mode: 'home' | 'todo' = 'home') => {
@@ -672,6 +731,10 @@ const ClassroomPage: React.FC = () => {
         due_at: editAsgnForm.due_at ? new Date(editAsgnForm.due_at).toISOString() : null,
         max_marks: Number(editAsgnForm.max_marks) || 100,
         allow_late: editAsgnForm.allow_late,
+        topic_module: editAsgnForm.topic_module || 'General Classwork',
+        late_penalty_pct_per_day: Number(editAsgnForm.late_penalty_pct_per_day || 0),
+        grace_minutes: Number(editAsgnForm.grace_minutes || 0),
+        target_sections: editAsgnForm.target_sections,
       });
       setEditingAsgn(null);
       showToast('Assignment updated', 'success');
@@ -790,7 +853,6 @@ const ClassroomPage: React.FC = () => {
         setSelectedFile(null);
         setSubmissionNotes('');
         if (fileInputRef.current) fileInputRef.current.value = '';
-        await loadWorkspace(activeId);
       } else if (submitMode === 'GOOGLE_DRIVE_AUTO') {
         if (!selectedFile) {
           showToast('Please choose a file from your device first', 'error');
@@ -857,7 +919,10 @@ const ClassroomPage: React.FC = () => {
           coProfSection !== 'ALL' && coProfRole === 'Co-Instructor'
             ? `Instructor (${coProfSection})`
             : coProfRole,
-        assigned_sections: coProfSection === 'ALL' ? ['ALL'] : [coProfSection],
+        assigned_sections:
+          coProfSection === 'ALL'
+            ? ['ALL']
+            : coProfSection.split(',').map((s) => s.trim()).filter(Boolean),
       });
       showToast(resData?.message || 'Added Co-Professor', 'success');
       setCoProfEmail('');
@@ -873,8 +938,10 @@ const ClassroomPage: React.FC = () => {
     try {
       const resData = await classroomApi.addTA(activeId, {
         ...newTaForm,
-        assigned_sections: taSection === 'ALL' ? ['ALL'] : [taSection],
-        lab_hours: '',
+        assigned_sections:
+          taSection === 'ALL'
+            ? ['ALL']
+            : taSection.split(',').map((s) => s.trim()).filter(Boolean),
       });
       showToast(resData?.message || 'Added Course TA', 'success');
       setNewTaForm({
@@ -931,13 +998,21 @@ const ClassroomPage: React.FC = () => {
     }
   };
 
-  const handleUpdateInstructorSection = async (professorId: number, sectionVal: string) => {
+  const handleUpdateInstructorSection = async (
+    professorId: number,
+    sectionVal: string | string[]
+  ) => {
     if (!activeId) return;
     try {
+      const nextSections = Array.isArray(sectionVal)
+        ? sectionVal
+        : sectionVal === 'ALL'
+          ? ['ALL']
+          : sectionVal.split(',').map((s) => s.trim()).filter(Boolean);
       const resData = await classroomApi.updateInstructorSections(
         activeId,
         professorId,
-        sectionVal === 'ALL' ? ['ALL'] : [sectionVal]
+        nextSections.length > 0 ? nextSections : ['ALL']
       );
       showToast(resData?.message || 'Updated instructor section scope', 'success');
       await loadWorkspace(activeId, { forceSilent: true });
@@ -1118,7 +1193,11 @@ const ClassroomPage: React.FC = () => {
   const handleImportTcsRoster = async () => {
     if (!activeId || !tcsCsvText.trim()) return;
     try {
-      const resData = await classroomApi.importTcsRoster(activeId, tcsCsvText);
+      const resData = await classroomApi.importTcsRoster(
+        activeId,
+        tcsCsvText,
+        rosterDefaultSection
+      );
       showToast(resData?.message || 'TCS iON Roster synced!', 'success');
       await loadWorkspace(activeId);
     } catch (err: any) {
@@ -1146,6 +1225,48 @@ const ClassroomPage: React.FC = () => {
 
   const perms = workspace?.permissions || {};
   const off = workspace?.offering;
+
+  const isActualStaff = Boolean(perms.is_instructor || perms.is_admin || perms.is_ta);
+  const effectiveStaff = Boolean(isActualStaff && !studentPreviewSection);
+  const effectiveCanManage = Boolean(perms.can_manage_course && !studentPreviewSection);
+  const effectiveCanAnnounce = Boolean(perms.can_announce && !studentPreviewSection);
+  const effectiveCanGrade = Boolean(perms.can_grade && !studentPreviewSection);
+  const effectivePerms = React.useMemo(
+    () =>
+      studentPreviewSection
+        ? {
+            ...perms,
+            is_instructor: false,
+            is_admin: false,
+            is_ta: false,
+            is_coordinator: false,
+            can_manage_course: false,
+            can_announce: false,
+            can_post_announcement: false,
+            can_grade: false,
+            is_enrolled: true,
+            my_section: studentPreviewSection,
+          }
+        : perms,
+    [perms, studentPreviewSection]
+  );
+
+  const pendingClassworkCount = React.useMemo(() => {
+    const asgns: any[] = Array.isArray(workspace?.assignments) ? workspace.assignments : [];
+    if (effectiveCanGrade || effectiveCanManage) {
+      return asgns.reduce((acc, a) => {
+        const subs = Array.isArray(a.submissions) ? a.submissions : [];
+        return (
+          acc +
+          subs.filter((s: any) => s.marks_obtained === null || s.marks_obtained === undefined).length
+        );
+      }, 0);
+    }
+    if (!effectiveStaff) {
+      return asgns.filter((a) => !a.my_submission).length;
+    }
+    return 0;
+  }, [workspace?.assignments, effectiveCanGrade, effectiveCanManage, effectiveStaff]);
 
   const offeringSectionsList: string[] = React.useMemo(() => {
     const raw: string[] = Array.isArray(off?.sections) ? off.sections : [];
@@ -1219,16 +1340,19 @@ const ClassroomPage: React.FC = () => {
       <div className="relative min-h-screen flex flex-col bg-transparent text-[#0A0A0C] dark:text-[#F5F4F0] selection:bg-[#E04F33] selection:text-white overflow-x-hidden">
         <ScrollProgressBar />
         <GlobalNavbar />
-        <main className="relative z-10 flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 py-16 flex items-center justify-center">
+        <CinematicPageBanner
+          compact
+          videoSrc="/hero/jklu-classroom-banner.mp4"
+          posterSrc="/hero/jklu-classroom-banner-poster.jpg"
+          objectPosition="center 58%"
+          ariaLabel="Sunlit JKLU seminar and lecture studio overlooking the campus rotunda"
+          title="Course Classrooms"
+          subtitle="Section-scoped academic workspaces for enrolled @jklu.edu.in students, faculty, and TAs."
+        />
+        <main className="relative z-10 flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 py-12 flex items-center justify-center">
           <div className={`${cardSurface} w-full p-8 sm:p-10 space-y-5 text-center`}>
-            <div className="w-12 h-12 rounded-2xl bg-[#896ABD]/10 text-[#896ABD] dark:text-[#C084FC] flex items-center justify-center mx-auto">
-              <ShieldCheck className="w-6 h-6" />
-            </div>
-            <div className="space-y-2">
-              <span className="font-mono-tabular text-[11px] uppercase tracking-wider text-[#E04F33] font-semibold">
-                Per-Course RBAC Workspace
-              </span>
-              <h1 className="text-2xl font-semibold tracking-tight">
+            <div className="space-y-2.5">
+              <h1 className="font-display text-[28px] sm:text-[32px] font-normal tracking-[-0.02em] text-[#0F0F10] dark:text-[#F5F4F0]">
                 Sign in to access your JKLU Classrooms
               </h1>
               <p className="text-sm text-[#5C5B57] dark:text-[#A09F9A] max-w-lg mx-auto leading-relaxed">
@@ -1268,8 +1392,31 @@ const ClassroomPage: React.FC = () => {
     <div className="relative min-h-screen flex flex-col bg-transparent text-[#0A0A0C] dark:text-[#F5F4F0] selection:bg-[#E04F33] selection:text-white overflow-x-hidden">
       <ScrollProgressBar />
 
-      {/* Unified Global Navigation Bar */}
+      {/* Unified Global Navigation Bar (Transparent Zero-Blur over Cinematic Banner) */}
       <GlobalNavbar />
+
+      {/* Compact 2D Anime Sunlit Seminar Studio Banner */}
+      <CinematicPageBanner
+        compact
+        videoSrc="/hero/jklu-classroom-banner.mp4"
+        posterSrc="/hero/jklu-classroom-banner-poster.jpg"
+        objectPosition="center 58%"
+        ariaLabel="Sunlit JKLU seminar and lecture studio overlooking the campus rotunda"
+        title={
+          off
+            ? `${off.course_code} · ${off.course_name}`
+            : isProfessorOrAdmin
+              ? 'Teaching Hub'
+              : taOfferingSet.size > 0
+                ? 'Classroom & TA Workspace'
+                : 'My Classrooms'
+        }
+        subtitle={
+          off
+            ? `${off.programme} · Batch ${off.batch_year} · Semester ${off.semester} (${off.section})`
+            : `${offerings.length} active course workspace(s) · Section-scoped streams, submissions, attendance & grades`
+        }
+      />
 
       {/* Full-Width Classroom Shell: Persistent Left Sidebar + Home Hub or Active Course */}
       <main className="relative z-10 flex-1 max-w-[1680px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
@@ -1543,10 +1690,10 @@ const ClassroomPage: React.FC = () => {
         ) : (
           <>
             <ConfettiBurst triggerKey={submitCelebrationKey} />
-            {/* Editorial Course Header Card with Guaranteed-Contrast Banner */}
-            <section className={`${cardSurface} overflow-hidden`}>
+            {/* Compact Editorial Course Header Card (Zero Glow Slop, Above-the-Fold Optimized) */}
+            <section className="rounded-[16px] border border-[#E5E2DC] dark:border-white/10 bg-white dark:bg-[#13131A] overflow-hidden">
               {/* Visual Course Banner Strip (Custom Professor Image or Preset + Guaranteed Dark Scrim) */}
-              <div className="relative h-36 sm:h-44 w-full overflow-hidden bg-[#0F121C]">
+              <div className="relative h-28 sm:h-32 w-full overflow-hidden bg-[#0F121C]">
                 <img
                   src={getCourseBannerImage(off)}
                   alt=""
@@ -1565,217 +1712,154 @@ const ClassroomPage: React.FC = () => {
                   style={COURSE_BANNER_SCRIM_STYLE}
                   aria-hidden="true"
                 />
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0"
-                  style={{
-                    background:
-                      'radial-gradient(420px circle at 88% 25%, rgba(224,79,51,0.28), transparent 62%), radial-gradient(460px circle at 18% 85%, rgba(137,106,189,0.28), transparent 60%)',
-                  }}
-                />
-                <div className="relative z-10 h-full p-5 sm:p-7 flex flex-col justify-between">
-                  <div className="flex items-start justify-between gap-3 flex-wrap">
-                    <div className="flex items-center gap-2 flex-wrap text-xs">
-                      <span className="px-2.5 py-0.5 rounded-md font-mono-tabular font-semibold bg-black/55 border border-white/25 text-white backdrop-blur-sm">
+                <div className="relative z-10 h-full px-5 py-4 sm:px-6 sm:py-4.5 flex flex-col justify-between">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 flex-wrap text-xs font-mono-tabular">
+                      <span className="px-2 py-0.5 rounded-[6px] font-semibold bg-black/60 border border-white/20 text-white">
                         {off.course_code}
                       </span>
                       <span
-                        className="font-mono-tabular text-white/95 font-medium"
+                        className="text-white/95 font-medium"
                         style={{ textShadow: COURSE_BANNER_TEXT_SHADOW }}
                       >
-                        {off.programme} · Batch {off.batch_year} · Semester {off.semester} ({off.section})
+                        {off.programme} · Batch {off.batch_year} · Sem {off.semester} ({off.section})
                       </span>
-                      <span className="px-2 py-0.5 rounded font-mono-tabular text-[11px] bg-black/45 border border-white/20 text-white/95 backdrop-blur-sm">
+                      <span className="hidden sm:inline-block px-2 py-0.5 rounded-[6px] text-[11px] bg-black/45 border border-white/15 text-white/90">
                         TCS iON: {off.tcs_ion_course_id || `TCS-ION-${off.course_code}`}
                       </span>
                     </div>
 
-                    {perms.can_manage_course && (
-                      <button
-                        type="button"
-                        onClick={() => openBannerModal(off)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-black/60 hover:bg-[#E04F33] text-white border border-white/25 backdrop-blur-sm shadow-sm transition-colors"
-                      >
-                        <ImageIcon className="w-3.5 h-3.5" />
-                        <span>Customize Banner</span>
-                      </button>
-                    )}
+                    <div className="flex items-center gap-1.5">
+                      {perms.can_manage_course && off.join_code && (
+                        <div className="inline-flex items-center gap-1 px-2 py-1 rounded-[8px] bg-black/65 border border-white/20 text-white text-xs font-mono-tabular">
+                          <span className="text-white/70 hidden sm:inline">Code:</span>
+                          <code className="font-semibold">{off.join_code}</code>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyJoinCode(off.join_code)}
+                            title="Copy elective join code"
+                            aria-label="Copy elective join code"
+                            className="p-0.5 rounded hover:text-[#E04F33] transition-colors"
+                          >
+                            {copiedJoinCode ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleRegenerateJoinCode}
+                            disabled={regeneratingJoinCode}
+                            title="Generate new random join code"
+                            aria-label="Generate new random join code"
+                            className="p-0.5 rounded hover:text-[#E04F33] disabled:opacity-40 transition-colors"
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${regeneratingJoinCode ? 'animate-spin' : ''}`}
+                            />
+                          </button>
+                        </div>
+                      )}
+                      {perms.can_manage_course && (
+                        <button
+                          type="button"
+                          onClick={() => openBannerModal(off)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[8px] text-xs font-medium bg-black/65 hover:bg-[#E04F33] text-white border border-white/20 transition-colors"
+                        >
+                          <ImageIcon className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Banner</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  <div>
-                    <h1
-                      className="text-2xl sm:text-3xl font-bold tracking-tight text-white"
-                      style={{ textShadow: COURSE_BANNER_TEXT_SHADOW }}
-                    >
-                      {off.course_name}
-                    </h1>
-                  </div>
+                  <h1
+                    className="font-display text-[22px] sm:text-[28px] font-normal tracking-[-0.02em] leading-[1.12] text-white line-clamp-1"
+                    style={{ textShadow: COURSE_BANNER_TEXT_SHADOW }}
+                  >
+                    {off.course_name}
+                  </h1>
                 </div>
               </div>
 
-              <div className="p-6 sm:p-7 flex flex-col lg:flex-row lg:items-start justify-between gap-6">
-                <div className="space-y-3 max-w-3xl">
+              {/* Compact 1-Strip Attribution & Role/Section Bar */}
+              <div className="px-5 py-3.5 sm:px-6 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+                <div className="space-y-1 min-w-0">
                   {off.description && (
-                    <p className="text-xs sm:text-sm text-[#353430] max-w-2xl leading-relaxed">
+                    <p className="text-[13px] text-[#3A3935] dark:text-[#D0CEC8] line-clamp-1 max-w-3xl">
                       {off.description}
                     </p>
                   )}
-
-                  {/* Flat Dot-Separated Faculty & TA Attribution */}
-                  <div className="pt-1 space-y-1.5 text-xs">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="inline-flex items-center gap-1 font-mono-tabular text-[11px] uppercase tracking-wider text-[#5C5B57] dark:text-[#8E8D88]">
-                        <GraduationCap className="w-3.5 h-3.5 text-[#896ABD]" />
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                    <span className="text-[#5C5B57] dark:text-[#A09F9A]">
+                      <strong className="font-mono-tabular font-medium text-[#0F0F10] dark:text-[#F5F4F0]">
                         Faculty:
-                      </span>
-                      <span className="font-medium text-[#0A0A0C] dark:text-[#F5F4F0]">
-                        {workspace.instructors
-                          .map((inst: any) => `${inst.name} (${inst.role_label})`)
+                      </strong>{' '}
+                      {workspace.instructors
+                        .map((inst: any) => `${inst.name} (${inst.role_label})`)
+                        .join(' · ')}
+                    </span>
+                    {workspace.tas.length > 0 && (
+                      <span className="text-[#5C5B57] dark:text-[#A09F9A]">
+                        <strong className="font-mono-tabular font-medium text-[#0F0F10] dark:text-[#F5F4F0]">
+                          TAs:
+                        </strong>{' '}
+                        {workspace.tas
+                          .map((ta: any) =>
+                            ta.public_phone ? `${ta.public_name} (${ta.public_phone})` : ta.public_name
+                          )
                           .join(' · ')}
                       </span>
-                    </div>
-                    {workspace.tas.length > 0 && (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-mono-tabular text-[11px] uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
-                          Course TAs:
-                        </span>
-                        <span className="text-[#5C5B57] dark:text-[#C4C3BE]">
-                          {workspace.tas
-                            .map((ta: any) =>
-                              ta.public_phone ? `${ta.public_name} (${ta.public_phone})` : ta.public_name
-                            )
-                            .join(' · ')}
-                        </span>
-                      </div>
                     )}
                   </div>
                 </div>
 
-                {/* Right Status Panel */}
-                <div className="bg-[#FAF9F6]/90 dark:bg-white/[0.03] border border-[#E5E2DC]/80 dark:border-white/10 rounded-xl p-4 text-xs space-y-2.5 shrink-0 min-w-[265px]">
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="text-[#5C5B57] dark:text-[#94938E]">Your Role</span>
-                    <span className="px-2 py-0.5 rounded font-mono-tabular text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                      {perms.is_instructor
-                        ? 'Course Professor'
-                        : perms.is_ta
-                          ? 'Course TA'
-                          : perms.is_enrolled
-                            ? `Enrolled (${perms.my_enroll_source || 'Auto'})`
-                            : 'Viewer'}
-                    </span>
-                  </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0 font-mono-tabular text-[11px]">
+                  <span className="px-2 py-1 rounded-[6px] bg-[#FAF9F6] dark:bg-white/[0.06] border border-[#E5E2DC] dark:border-white/10 font-medium text-[#0F0F10] dark:text-[#F5F4F0]">
+                    {perms.is_instructor
+                      ? 'Professor'
+                      : perms.is_ta
+                        ? 'Course TA'
+                        : perms.is_enrolled
+                          ? 'Enrolled'
+                          : 'Viewer'}
+                  </span>
 
                   {!perms.is_instructor && !perms.is_admin && !perms.is_ta && perms.my_section && (
-                    <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#E5E2DC]/70 dark:border-white/10">
-                      <span className="text-[#5C5B57] dark:text-[#94938E]">Your Section</span>
-                      <div className="flex items-center gap-2">
-                        <span className="px-2 py-0.5 rounded font-mono-tabular text-[11px] font-semibold bg-[#896ABD]/12 text-[#5B3B96]">
-                          {perms.my_section}
-                        </span>
-                        <StudentSectionTransferButton
-                          offeringId={Number(off.id)}
-                          currentSection={perms.my_section}
-                          sections={offeringSectionsList}
-                          onToast={showToast}
-                        />
-                      </div>
-                    </div>
+                    <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[6px] bg-[#FAF9F6] border border-[#E5E2DC] text-[#0F0F10]">
+                      <span>{perms.my_section}</span>
+                      <StudentSectionTransferButton
+                        offeringId={Number(off.id)}
+                        currentSection={perms.my_section}
+                        sections={offeringSectionsList}
+                        onToast={showToast}
+                      />
+                    </span>
                   )}
 
                   {(perms.is_instructor || perms.is_ta || perms.is_admin) && (
-                    <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#E5E2DC]/70 dark:border-white/10">
-                      <span className="text-[#5C5B57] dark:text-[#94938E]">Teaching Scope</span>
-                      <span className="px-2 py-0.5 rounded font-mono-tabular text-[11px] font-semibold bg-[#896ABD]/12 text-[#5B3B96]">
-                        {isUnrestrictedStaff ? 'All Sections' : myAssignedSections.join(', ')}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Strictly Student-Only TCS iON Attendance */}
-                  {!perms.is_instructor &&
-                    !perms.is_admin &&
-                    !perms.is_ta &&
-                    (perms.is_enrolled ||
-                      (perms.my_attendance_pct !== null && perms.my_attendance_pct !== undefined)) && (
-                      <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#E5E2DC]/70 dark:border-white/10">
-                        <span className="text-[#5C5B57] dark:text-[#94938E]">TCS iON Attendance</span>
-                        {perms.my_attendance_pct !== null && perms.my_attendance_pct !== undefined ? (
-                          <span
-                            className={`font-mono-tabular font-semibold ${
-                              perms.my_attendance_pct < 75
-                                ? 'text-rose-600 dark:text-rose-400'
-                                : 'text-emerald-600 dark:text-emerald-400'
-                            }`}
-                          >
-                            {perms.my_attendance_pct}%
-                          </span>
-                        ) : (
-                          <span className="font-mono-tabular text-[11px] text-[#5C5B57] dark:text-[#8E8D88]">
-                            Not synced
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                  {/* Instructor / Admin-Only Join Code with 1-Click Copy */}
-                  {perms.can_manage_course && off.join_code && (
-                    <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#E5E2DC]/70 dark:border-white/10">
-                      <span className="text-[#5C5B57] dark:text-[#94938E]">Elective Join Code</span>
-                      <div className="flex items-center gap-1.5">
-                        <code className="px-2 py-0.5 rounded font-mono-tabular font-semibold bg-black/[0.05] dark:bg-white/[0.08]">
-                          {off.join_code}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => handleCopyJoinCode(off.join_code)}
-                          title="Copy join code"
-                          aria-label="Copy join code"
-                          className="p-1 rounded border border-[#E5E2DC] dark:border-white/15 hover:border-[#896ABD] transition-[border-color]"
-                        >
-                          {copiedJoinCode ? (
-                            <Check className="w-3 h-3 text-emerald-500" />
-                          ) : (
-                            <Copy className="w-3 h-3" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleRegenerateJoinCode}
-                          disabled={regeneratingJoinCode}
-                          title="Generate new random join code"
-                          aria-label="Generate new random join code"
-                          className="p-1 rounded border border-[#E5E2DC] dark:border-white/15 hover:border-[#E04F33] disabled:opacity-40 transition-[border-color]"
-                        >
-                          <RefreshCw
-                            className={`w-3 h-3 ${regeneratingJoinCode ? 'animate-spin' : ''}`}
-                          />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-between gap-4 pt-2 border-t border-[#E5E2DC]/70 dark:border-white/10">
-                    <span className="text-[#5C5B57] dark:text-[#94938E]">Registered Students</span>
-                    <span className="font-mono-tabular font-semibold">
-                      {workspace.roster_count} Enrolled
+                    <span className="px-2 py-1 rounded-[6px] bg-[#FAF9F6] border border-[#E5E2DC] text-[#5C5B57]">
+                      Scope: {isUnrestrictedStaff ? 'All Sections' : myAssignedSections.join(', ')}
                     </span>
-                  </div>
+                  )}
 
-                  <div className="pt-1.5 space-y-2">
-                    <Link
-                      to={`/past-papers?q=${encodeURIComponent(off.course_code)}`}
-                      className="w-full py-2 px-3 rounded-lg border border-[#E5E2DC] dark:border-white/15 bg-white/80 dark:bg-white/[0.04] hover:border-[#E04F33] transition-[border-color] inline-flex items-center justify-center gap-1.5 font-medium"
-                    >
-                      <FileText className="w-3.5 h-3.5 text-[#E04F33]" />
-                      <span>View {off.course_code} Past Papers</span>
-                    </Link>
-                  </div>
+                  <span className="px-2 py-1 rounded-[6px] bg-[#FAF9F6] border border-[#E5E2DC] text-[#5C5B57]">
+                    {workspace.roster_count} students
+                  </span>
+
+                  <Link
+                    to={`/past-papers?q=${encodeURIComponent(off.course_code)}`}
+                    className="px-2.5 py-1 rounded-[6px] border border-[#E5E2DC] bg-white hover:border-[#E04F33] hover:text-[#E04F33] text-[#0F0F10] inline-flex items-center gap-1 transition-colors"
+                  >
+                    <FileText className="w-3 h-3 text-[#E04F33]" />
+                    <span>Papers ↗</span>
+                  </Link>
                 </div>
               </div>
             </section>
 
-            {/* Student Progress Overview Strip (Strictly Student-Only) */}
+            {/* Compact 1-Row Student Progress Strip (Strictly Student-Only, Saves ~140px Vertical Space) */}
             {!perms.is_instructor &&
               !perms.is_admin &&
               !perms.is_ta &&
@@ -1802,82 +1886,103 @@ const ClassroomPage: React.FC = () => {
                       (Number(a.my_submission.marks_obtained) / Number(a.max_marks || 100)) * 100
                     ),
                   }));
+                const avgScore =
+                  gradedSeries.length > 0
+                    ? Math.round(
+                        gradedSeries.reduce((sum, item) => sum + item.value, 0) /
+                          gradedSeries.length
+                      )
+                    : null;
                 const attendancePct =
                   perms.my_attendance_pct !== null && perms.my_attendance_pct !== undefined
                     ? Number(perms.my_attendance_pct)
                     : null;
 
                 return (
-                  <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    <div className={`${cardSurface} p-4`}>
-                      <ProgressRing
-                        value={submissionPct}
-                        label="Classwork Completion"
-                        sublabel={
-                          totalAsgns > 0
-                            ? `${submittedCount} of ${totalAsgns} submitted`
-                            : 'No assignments published yet'
-                        }
-                        accentColor={CHART_COLORS.emerald}
-                        emptyText="—"
-                      />
-                    </div>
-                    <div className={`${cardSurface} p-4`}>
-                      <ProgressRing
-                        value={attendancePct}
-                        label="TCS iON Attendance"
-                        sublabel="75% minimum requirement"
-                        thresholdPct={75}
-                        accentColor={CHART_COLORS.emerald}
-                        belowThresholdColor={CHART_COLORS.vermilion}
-                        emptyText="Not synced"
-                      />
-                    </div>
-                    <div className={`${cardSurface} p-4 flex flex-col justify-between gap-2`}>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-[#0A0A0C] dark:text-[#F5F4F0]">
-                          Graded Score Trend
-                        </span>
-                        <span className="text-[11px] font-mono-tabular text-[#5C5B57] dark:text-[#A09F9A]">
-                          {gradedSeries.length > 0
-                            ? `${gradedSeries.length} evaluated`
-                            : 'Awaiting grades'}
+                  <section className="rounded-[12px] border border-[#E5E2DC] dark:border-white/10 bg-white dark:bg-[#13131A] px-4 py-3 grid grid-cols-1 sm:grid-cols-3 gap-3 sm:divide-x sm:divide-[#E5E2DC] dark:sm:divide-white/10">
+                    <div className="space-y-1.5 sm:pr-3">
+                      <div className="flex items-baseline justify-between text-xs">
+                        <span className="text-[#5C5B57] font-medium">Classwork</span>
+                        <span className="font-mono-tabular font-semibold text-[#0F0F10] dark:text-[#F5F4F0]">
+                          {totalAsgns > 0 ? `${submittedCount}/${totalAsgns} (${submissionPct}%)` : '—'}
                         </span>
                       </div>
-                      {gradedSeries.length > 0 ? (
-                        <Sparkline
-                          data={gradedSeries}
-                          accentColor={CHART_COLORS.lavender}
-                          height={44}
-                          unitLabel="%"
-                          ariaLabel="Your graded assignment scores in this course"
+                      <div className="h-1.5 w-full rounded-full bg-[#FAF9F6] border border-[#E5E2DC]/80 overflow-hidden">
+                        <div
+                          className="h-full bg-[#0F0F10] rounded-full transition-all duration-300"
+                          style={{ width: `${submissionPct ?? 0}%` }}
                         />
-                      ) : (
-                        <p className="text-[11px] text-[#5C5B57] dark:text-[#A09F9A] leading-relaxed">
-                          Evaluated assignment percentage scores will chart here once graded by faculty or TAs.
-                        </p>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 sm:px-3">
+                      <div className="flex items-baseline justify-between text-xs">
+                        <span className="text-[#5C5B57] font-medium">TCS iON Attendance</span>
+                        <span
+                          className={`font-mono-tabular font-semibold ${
+                            attendancePct === null
+                              ? 'text-[#5C5B57]'
+                              : attendancePct < 75
+                                ? 'text-rose-600'
+                                : 'text-emerald-700'
+                          }`}
+                        >
+                          {attendancePct !== null ? `${attendancePct}%` : 'Not synced'}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[#FAF9F6] border border-[#E5E2DC]/80 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            attendancePct !== null && attendancePct < 75
+                              ? 'bg-[#E04F33]'
+                              : 'bg-emerald-600'
+                          }`}
+                          style={{ width: `${Math.min(100, attendancePct ?? 0)}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 sm:pl-3">
+                      <div className="min-w-0">
+                        <div className="text-xs text-[#5C5B57] font-medium">Graded Average</div>
+                        <div className="text-xs font-mono-tabular font-semibold text-[#0F0F10] dark:text-[#F5F4F0]">
+                          {avgScore !== null
+                            ? `${avgScore}% (${gradedSeries.length} graded)`
+                            : 'Awaiting grades'}
+                        </div>
+                      </div>
+                      {gradedSeries.length > 0 && (
+                        <div className="w-24 shrink-0">
+                          <Sparkline
+                            data={gradedSeries}
+                            accentColor="#E04F33"
+                            height={26}
+                            unitLabel="%"
+                            ariaLabel="Your graded assignment scores in this course"
+                          />
+                        </div>
                       )}
                     </div>
                   </section>
                 );
               })()}
 
-            {/* Staff Multi-Section Self-Selection & Cross-Section View Filter Bar */}
+            {/* Unified Staff Scope & Student-Preview Bar */}
             {(perms.is_instructor || perms.is_ta || perms.is_admin) && (
-              <div className={`${cardSurface} px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs`}>
+              <div className="rounded-[12px] border border-[#E5E2DC] dark:border-white/10 bg-white dark:bg-[#13131A] px-4 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs">
                 {perms.is_instructor && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono-tabular text-[10px] uppercase tracking-wider font-semibold text-[#5C5B57]">
-                      I Teach Section(s):
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono-tabular text-[11px] font-medium text-[#5C5B57] mr-1">
+                      Teaching:
                     </span>
                     <button
                       type="button"
                       disabled={savingMySections}
                       onClick={() => toggleMySectionChip('ALL')}
-                      className={`px-2.5 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border transition-colors ${
+                      className={`px-2.5 py-1 rounded-[8px] font-mono-tabular text-[11px] font-medium border transition-colors ${
                         isUnrestrictedStaff
-                          ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
-                          : 'bg-[#FAF9F6] text-[#353430] border-[#DDD8CE] hover:border-[#896ABD]'
+                          ? 'bg-[#0F0F10] text-white border-[#0F0F10]'
+                          : 'bg-[#FAF9F6] text-[#0F0F10] border-[#E5E2DC] hover:border-[#0F0F10]'
                       }`}
                     >
                       All Sections
@@ -1892,10 +1997,10 @@ const ClassroomPage: React.FC = () => {
                           type="button"
                           disabled={savingMySections}
                           onClick={() => toggleMySectionChip(sec)}
-                          className={`px-2.5 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border transition-colors ${
+                          className={`px-2.5 py-1 rounded-[8px] font-mono-tabular text-[11px] font-medium border transition-colors ${
                             active
                               ? 'bg-[#E04F33] text-white border-[#E04F33]'
-                              : 'bg-[#FAF9F6] text-[#353430] border-[#DDD8CE] hover:border-[#896ABD]'
+                              : 'bg-[#FAF9F6] text-[#0F0F10] border-[#E5E2DC] hover:border-[#0F0F10]'
                           }`}
                         >
                           {sec}
@@ -1908,13 +2013,13 @@ const ClassroomPage: React.FC = () => {
                         value={newSectionName}
                         onChange={(e) => setNewSectionName(e.target.value)}
                         placeholder="+ Sec C"
-                        className="w-20 px-2 py-1 rounded-lg border border-[#DDD8CE] bg-white text-[11px] focus:outline-none focus:border-[#896ABD]"
+                        className="w-20 px-2 py-1 rounded-[8px] border border-[#E5E2DC] bg-[#FAF9F6] text-[11px] focus:outline-none focus:bg-white focus:border-[#0F0F10]"
                       />
                       {newSectionName.trim() && (
                         <button
                           type="submit"
                           disabled={addingSection}
-                          className="px-2 py-1 rounded-lg bg-[#896ABD] text-white text-[10px] font-semibold"
+                          className="px-2 py-1 rounded-[8px] bg-[#0F0F10] text-white text-[10px] font-medium"
                         >
                           Add
                         </button>
@@ -1924,19 +2029,19 @@ const ClassroomPage: React.FC = () => {
                 )}
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-mono-tabular text-[10px] uppercase tracking-wider font-semibold text-[#5C5B57] mr-1">
-                    View Filter:
+                  <span className="font-mono-tabular text-[11px] font-medium text-[#5C5B57] mr-1">
+                    Filter:
                   </span>
                   <button
                     type="button"
                     onClick={() => setSectionViewFilter('ALL')}
-                    className={`px-2.5 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border transition-colors ${
+                    className={`px-2.5 py-1 rounded-[8px] font-mono-tabular text-[11px] font-medium border transition-colors ${
                       sectionViewFilter === 'ALL'
-                        ? 'bg-[#896ABD] text-white border-[#896ABD]'
-                        : 'bg-white text-[#353430] border-[#DDD8CE] hover:border-[#896ABD]'
+                        ? 'bg-[#0F0F10] text-white border-[#0F0F10]'
+                        : 'bg-white text-[#0F0F10] border-[#E5E2DC] hover:border-[#0F0F10]'
                     }`}
                   >
-                    All Sections
+                    All
                   </button>
                   {offeringSectionsList.map((sec) => {
                     const isMine =
@@ -1947,27 +2052,29 @@ const ClassroomPage: React.FC = () => {
                         key={`view-${sec}`}
                         type="button"
                         onClick={() => setSectionViewFilter(sec)}
-                        className={`px-2.5 py-1 rounded-lg font-mono-tabular text-[11px] font-semibold border transition-colors ${
+                        className={`px-2.5 py-1 rounded-[8px] font-mono-tabular text-[11px] font-medium border transition-colors ${
                           sectionViewFilter.toLowerCase() === sec.toLowerCase()
-                            ? 'bg-[#896ABD] text-white border-[#896ABD]'
-                            : 'bg-white text-[#353430] border-[#DDD8CE] hover:border-[#896ABD]'
+                            ? 'bg-[#0F0F10] text-white border-[#0F0F10]'
+                            : 'bg-white text-[#0F0F10] border-[#E5E2DC] hover:border-[#0F0F10]'
                         }`}
                       >
                         {sec}
-                        {!isMine ? ' (Read-only)' : ''}
+                        {!isMine ? ' (View)' : ''}
                       </button>
                     );
                   })}
-                  <div className="ml-auto">
-                    <StudentPreviewBanner
-                      previewSection={studentPreviewSection}
-                      sections={offeringSectionsList}
-                      onChangePreview={(sec) => {
-                        setStudentPreviewSection(sec);
-                        if (sec) setSectionViewFilter(sec);
-                      }}
-                    />
-                  </div>
+                  {!studentPreviewSection && (
+                    <div className="ml-auto">
+                      <StudentPreviewBanner
+                        previewSection={studentPreviewSection}
+                        sections={offeringSectionsList}
+                        onChangePreview={(sec) => {
+                          setStudentPreviewSection(sec);
+                          if (sec) setSectionViewFilter(sec);
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -1983,9 +2090,27 @@ const ClassroomPage: React.FC = () => {
               />
             )}
 
-            {/* Single-Row Scannable Navigation Tabs + Primary CTA */}
-            <div className="flex items-center justify-between flex-wrap gap-3 border-b border-[#E5E2DC] dark:border-white/10 pb-3.5">
-              <div className="flex items-center gap-2 flex-wrap">
+            {!isActualStaff && !user?.roll_no && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-2.5 text-xs text-amber-900 flex items-center justify-between gap-3 flex-wrap">
+                <span>
+                  Your University <strong>Roll No</strong> is missing from your profile — add it so TCS iON attendance &amp; Excel marksheets match automatically.
+                </span>
+                <Link
+                  to="/profile"
+                  className="px-3 py-1 rounded-lg bg-amber-900 text-white font-semibold text-[11px] hover:opacity-90 shrink-0"
+                >
+                  Update Profile Roll No
+                </Link>
+              </div>
+            )}
+
+            {/* Single-Row Accessible Navigation Tablist + Primary CTA */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-[#E5E2DC] dark:border-white/10 pb-3">
+              <div
+                role="tablist"
+                aria-label="Course workspace sections"
+                className="flex items-center gap-1.5 overflow-x-auto flex-nowrap pb-1 -mx-1 px-1 [scrollbar-width:none] w-full sm:w-auto"
+              >
                 {(
                   [
                     {
@@ -1994,42 +2119,49 @@ const ClassroomPage: React.FC = () => {
                       count:
                         (workspace.announcements?.length || 0) +
                         (workspace.assignments?.length || 0),
+                      badge: 0,
                       icon: <MessageSquare className="w-3.5 h-3.5" />,
                     },
                     {
                       id: 'classwork' as const,
                       label: 'Classwork',
                       count: workspace.assignments.length,
+                      badge: pendingClassworkCount,
                       icon: <FileCheck2 className="w-3.5 h-3.5" />,
                     },
                     {
                       id: 'materials' as const,
                       label: 'Materials',
                       count: null,
+                      badge: 0,
                       icon: <BookOpen className="w-3.5 h-3.5" />,
                     },
                     {
                       id: 'quizzes' as const,
                       label: 'Quizzes',
                       count: null,
+                      badge: 0,
                       icon: <Clock className="w-3.5 h-3.5" />,
                     },
                     {
                       id: 'attendance' as const,
                       label: 'Attendance',
                       count: null,
+                      badge: 0,
                       icon: <ListChecks className="w-3.5 h-3.5" />,
                     },
                     {
                       id: 'people' as const,
                       label: 'People',
                       count: peopleTotal,
+                      badge: 0,
                       icon: <Users className="w-3.5 h-3.5" />,
                     },
                     {
                       id: 'tcs_gradebook' as const,
                       label: 'Grades & TCS iON',
                       count: null,
+                      badge: 0,
                       icon: <Award className="w-3.5 h-3.5" />,
                     },
                   ] as const
@@ -2039,12 +2171,13 @@ const ClassroomPage: React.FC = () => {
                     <button
                       key={tab.id}
                       type="button"
-                      aria-pressed={isActive}
+                      role="tab"
+                      aria-selected={isActive}
                       onClick={() => setActiveTab(tab.id)}
-                      className={`relative px-4 py-2.5 rounded-xl text-sm font-medium inline-flex items-center gap-2 border transition-[border-color] ${
+                      className={`relative shrink-0 whitespace-nowrap h-10 px-3.5 rounded-[10px] text-[13px] font-medium inline-flex items-center gap-1.5 border transition-colors ${
                         isActive
-                          ? 'text-[#FAF9F6] dark:text-[#0A0A0C] border-transparent'
-                          : 'bg-white/95 dark:bg-[#13131A]/95 border-[#E5E2DC] dark:border-white/10 hover:border-[#896ABD]/50 text-[#0A0A0C] dark:text-[#F5F4F0]'
+                          ? 'text-[#FAF8F4] dark:text-[#0F0F10] border-transparent'
+                          : 'bg-white dark:bg-[#13131A] border-[#E5E2DC] dark:border-white/10 hover:border-[#0F0F10] text-[#0F0F10] dark:text-[#F5F4F0]'
                       }`}
                     >
                       {isActive && (
@@ -2053,18 +2186,34 @@ const ClassroomPage: React.FC = () => {
                           transition={
                             reducedMotion
                               ? { duration: 0 }
-                              : { type: 'spring', stiffness: 420, damping: 32 }
+                              : { type: 'spring', stiffness: 440, damping: 34 }
                           }
-                          className="absolute inset-0 rounded-xl bg-[#0A0A0C] dark:bg-[#F5F4F0] shadow-sm"
+                          className="absolute inset-0 rounded-[10px] bg-[#0F0F10] dark:bg-[#F5F4F0]"
                           aria-hidden="true"
                         />
                       )}
-                      <span className="relative z-10 inline-flex items-center gap-2">
+                      <span className="relative z-10 inline-flex items-center gap-1.5">
                         {tab.icon}
                         <span>{tab.label}</span>
                         {tab.count !== null && (
-                          <span className="font-mono-tabular text-[10px] opacity-75">
+                          <span className="font-mono-tabular text-[10px] opacity-70">
                             {tab.count}
+                          </span>
+                        )}
+                        {tab.badge > 0 && (
+                          <span
+                            title={
+                              effectiveCanGrade || effectiveCanManage
+                                ? `${tab.badge} ungraded submission(s)`
+                                : `${tab.badge} pending item(s)`
+                            }
+                            className={`px-1.5 py-0.5 rounded-full font-mono-tabular text-[10px] font-semibold leading-none ${
+                              isActive
+                                ? 'bg-[#E04F33] text-white'
+                                : 'bg-[#E04F33]/12 text-[#E04F33]'
+                            }`}
+                          >
+                            {tab.badge}
                           </span>
                         )}
                       </span>
@@ -2073,14 +2222,14 @@ const ClassroomPage: React.FC = () => {
                 })}
               </div>
 
-              {perms.can_announce && (
+              {effectiveCanAnnounce && (
                 <button
                   type="button"
                   onClick={() => {
                     setActiveTab('classwork');
                     setShowNewAssignmentModal(true);
                   }}
-                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-[#E04F33] hover:opacity-90 text-white inline-flex items-center gap-1.5 shadow-sm transition-opacity shrink-0"
+                  className="h-10 px-4 rounded-[10px] text-[13px] font-medium bg-[#0F0F10] hover:bg-[#E04F33] text-[#FAF8F4] inline-flex items-center gap-1.5 transition-colors active:scale-[0.98] shrink-0 self-start sm:self-auto"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Publish Assignment</span>
@@ -2093,7 +2242,7 @@ const ClassroomPage: React.FC = () => {
               <ClassroomStreamTab
                 workspace={workspace}
                 off={off}
-                perms={perms}
+                perms={effectivePerms}
                 user={user}
                 cardSurface={cardSurface}
                 inputSurface={inputSurface}
@@ -2157,7 +2306,7 @@ const ClassroomPage: React.FC = () => {
               <ClassroomClassworkTab
                 workspace={workspace}
                 off={off}
-                perms={perms}
+                perms={effectivePerms}
                 cardSurface={cardSurface}
                 sectionViewFilter={sectionViewFilter}
                 reducedMotion={reducedMotion}
@@ -2187,7 +2336,7 @@ const ClassroomPage: React.FC = () => {
               <ClassroomPeopleTab
                 workspace={workspace}
                 off={off}
-                perms={perms}
+                perms={effectivePerms}
                 user={user}
                 cardSurface={cardSurface}
                 offeringSectionsList={offeringSectionsList}
@@ -2232,8 +2381,8 @@ const ClassroomPage: React.FC = () => {
               <ModulesResourcesTab
                 offeringId={Number(off.id)}
                 courseCode={off.course_code}
-                isStaff={Boolean(perms.is_instructor || perms.is_admin || perms.is_ta)}
-                canCreate={Boolean(perms.can_announce || perms.can_manage_course)}
+                isStaff={effectiveStaff}
+                canCreate={effectiveCanAnnounce}
                 allowedSections={isUnrestrictedStaff ? offeringSectionsList : myAssignedSections}
                 previewSection={studentPreviewSection}
                 onToast={showToast}
@@ -2245,8 +2394,8 @@ const ClassroomPage: React.FC = () => {
               <QuizEnginePanel
                 offeringId={Number(off.id)}
                 courseCode={off.course_code}
-                isStaff={Boolean(perms.is_instructor || perms.is_admin || perms.is_ta)}
-                canCreate={Boolean(perms.can_announce || perms.can_manage_course)}
+                isStaff={effectiveStaff}
+                canCreate={effectiveCanAnnounce}
                 allowedSections={isUnrestrictedStaff ? offeringSectionsList : myAssignedSections}
                 previewSection={studentPreviewSection}
                 onRefreshWorkspace={() => loadWorkspace(Number(off.id), { forceSilent: true })}
@@ -2258,8 +2407,8 @@ const ClassroomPage: React.FC = () => {
             {activeTab === 'attendance' && (
               <AttendancePanel
                 offeringId={Number(off.id)}
-                isStaff={Boolean(perms.is_instructor || perms.is_admin || perms.is_ta)}
-                canManage={Boolean(perms.can_manage_course)}
+                isStaff={effectiveStaff}
+                canManage={effectiveCanManage}
                 allowedSections={isUnrestrictedStaff ? offeringSectionsList : myAssignedSections}
                 sectionFilter={sectionViewFilter}
                 roster={workspace.roster || []}
@@ -2272,7 +2421,7 @@ const ClassroomPage: React.FC = () => {
             {/* TAB 4: TCS iON BRIDGE & GOOGLE DRIVE GRADEBOOK */}
             {activeTab === 'tcs_gradebook' && (
               <div className="space-y-6">
-                {((!perms.can_grade && !perms.can_manage_course) || studentPreviewSection) && (
+                {(!isActualStaff || Boolean(studentPreviewSection)) && (
                   <MyGradesAttendancePanel
                     offeringId={Number(off.id)}
                     previewSection={studentPreviewSection}
@@ -2280,8 +2429,17 @@ const ClassroomPage: React.FC = () => {
                   />
                 )}
 
+                {perms.is_ta && !perms.can_grade && !perms.can_manage_course && !studentPreviewSection && (
+                  <section className={`${cardSurface} p-6 text-xs text-[#5C5B57] dark:text-[#A09F9A]`}>
+                    <strong className="text-sm text-[#0A0A0C] dark:text-[#F5F4F0] block mb-1">
+                      Read-Only Teaching Assistant Scope
+                    </strong>
+                    Grading weights, bulk marksheets, and re-evaluation approvals are hidden because grading permission is not enabled for your TA role in this course. Use the Student Preview toggle above if you want to inspect the student gradebook view.
+                  </section>
+                )}
+
                 {/* Interactive Excel Marks Sheet & Offline .xlsx Download / Upload (Faculty & Grading TAs) */}
-                {(perms.can_manage_course || perms.can_grade) && !studentPreviewSection && (
+                {(effectiveCanManage || effectiveCanGrade) && (
                   <>
                     <ExcelMarksSheet
                       offeringId={Number(off.id)}
@@ -2302,7 +2460,7 @@ const ClassroomPage: React.FC = () => {
                       gradeWeightsInitial={off.grade_weights}
                       assignments={workspace.assignments || []}
                       sectionFilter={sectionViewFilter}
-                      canManageCourse={Boolean(perms.can_manage_course)}
+                      canManageCourse={effectiveCanManage}
                       onRefreshWorkspace={() => loadWorkspace(Number(off.id), { forceSilent: true })}
                       onToast={showToast}
                     />
@@ -2310,7 +2468,7 @@ const ClassroomPage: React.FC = () => {
                 )}
 
                 {/* Staff Cohort Analytics & Histograms */}
-                {(perms.can_grade || perms.can_manage_course) && analytics && (
+                {(effectiveCanGrade || effectiveCanManage) && analytics && (
                   <section className={`${cardSurface} p-6 space-y-6`}>
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#E5E2DC]/70 dark:border-white/10">
                       <div>
@@ -2470,6 +2628,7 @@ const ClassroomPage: React.FC = () => {
                   </section>
                 )}
 
+              {(effectiveCanManage || effectiveCanGrade) && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 <section className={`${cardSurface} lg:col-span-6 p-6 space-y-4`}>
                   <div>
@@ -2484,206 +2643,102 @@ const ClassroomPage: React.FC = () => {
                     </p>
                   </div>
 
-                  {perms.can_manage_course || perms.can_grade ? (
-                    <div className="space-y-2.5 text-xs">
-                      {perms.can_manage_course && (
-                        <>
-                          <label className="font-medium block text-[#5C5B57] dark:text-[#C4C3BE]">
-                            Paste TCS iON Registration &amp; Attendance CSV (Roll_No, Name, Email, Section, Attendance_Pct, Credits)
-                          </label>
-                          <textarea
-                            rows={4}
-                            value={tcsCsvText}
-                            onChange={(e) => setTcsCsvText(e.target.value)}
-                            placeholder="2024BTECH042, Student Name, student@jklu.edu.in, Sec A, 94.5, 4"
-                            className={`${inputSurface} font-mono-tabular text-[11px]`}
-                          />
-                        </>
-                      )}
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        {perms.can_manage_course && (
-                          <button
-                            type="button"
-                            onClick={handleImportTcsRoster}
-                            className="px-4 py-2 rounded-xl bg-[#0A0A0C] dark:bg-[#F5F4F0] text-[#FAF9F6] dark:text-[#0A0A0C] hover:bg-[#E04F33] dark:hover:bg-[#E04F33] dark:hover:text-white font-semibold inline-flex items-center gap-1.5"
-                          >
-                            <FileSpreadsheet className="w-4 h-4" />
-                            <span>Sync TCS iON Roster</span>
-                          </button>
-                        )}
+                  <div className="space-y-2.5 text-xs">
+                    {effectiveCanManage && (
+                      <>
+                        <label className="font-medium block text-[#5C5B57] dark:text-[#C4C3BE]">
+                          Paste TCS iON Registration &amp; Attendance CSV (Roll_No, Name, Email, Section, Attendance_Pct, Credits)
+                        </label>
+                        <textarea
+                          rows={4}
+                          value={tcsCsvText}
+                          onChange={(e) => setTcsCsvText(e.target.value)}
+                          placeholder="2024BTECH042, Student Name, student@jklu.edu.in, Sec A, 94.5, 4"
+                          className={`${inputSurface} font-mono-tabular text-[11px]`}
+                        />
+                      </>
+                    )}
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {effectiveCanManage && (
                         <button
                           type="button"
-                          onClick={handleDownloadTcsMarksCsv}
-                          className="px-4 py-2 rounded-xl bg-[#E04F33] hover:opacity-90 text-white font-semibold inline-flex items-center gap-1.5"
+                          onClick={handleImportTcsRoster}
+                          className="px-4 py-2 rounded-xl bg-[#0A0A0C] dark:bg-[#F5F4F0] text-[#FAF9F6] dark:text-[#0A0A0C] hover:bg-[#E04F33] dark:hover:bg-[#E04F33] dark:hover:text-white font-semibold inline-flex items-center gap-1.5"
                         >
-                          <Download className="w-4 h-4" />
-                          <span>Export Marks (.csv)</span>
+                          <FileSpreadsheet className="w-4 h-4" />
+                          <span>Sync TCS iON Roster</span>
                         </button>
-                        {perms.can_manage_course && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setTcsCsvText(
-                                '2024BTECH042, Aman Pratap Singh, aman.student@jklu.edu.in, Sec A, 94.5, 4\n2024BTECH055, Kabir Sharma, kabir.student@jklu.edu.in, Sec A, 86.0, 4'
-                              )
-                            }
-                            className="px-3.5 py-2 rounded-xl border border-[#E5E2DC] dark:border-white/15 hover:border-[#896ABD] text-[#5C5B57] dark:text-[#C4C3BE] font-medium transition-[border-color]"
-                          >
-                            Insert Sample Format
-                          </button>
-                        )}
-                      </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleDownloadTcsMarksCsv}
+                        className="px-4 py-2 rounded-xl bg-[#E04F33] hover:opacity-90 text-white font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>Export Marks (.csv)</span>
+                      </button>
+                      {effectiveCanManage && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTcsCsvText(
+                              '2024BTECH042, Aman Pratap Singh, aman.student@jklu.edu.in, Sec A, 94.5, 4\n2024BTECH055, Kabir Sharma, kabir.student@jklu.edu.in, Sec A, 86.0, 4'
+                            )
+                          }
+                          className="px-3.5 py-2 rounded-xl border border-[#E5E2DC] dark:border-white/15 hover:border-[#896ABD] text-[#5C5B57] dark:text-[#C4C3BE] font-medium transition-[border-color]"
+                        >
+                          Insert Sample Format
+                        </button>
+                      )}
                     </div>
-                  ) : (
-                    <div className="p-4 rounded-xl bg-[#FAF9F6] dark:bg-white/[0.03] border border-[#E5E2DC]/80 dark:border-white/10 text-xs text-[#5C5B57] dark:text-[#A09F9A]">
-                      TCS iON roster import and marksheet CSV export are restricted to course instructors and authorized TAs. Your synced attendance and assignment grades are shown on the right.
-                    </div>
-                  )}
+                  </div>
                 </section>
 
-                {perms.can_manage_course || perms.can_grade ? (
-                  <section className={`${cardSurface} lg:col-span-6 p-6 space-y-4`}>
-                    <div>
-                      <span className="font-mono-tabular text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-700">
-                        Zero-Bloat Architecture
-                      </span>
-                      <h3 className="text-lg font-semibold mt-1.5">
-                        Google Drive Link-Only Storage Telemetry
-                      </h3>
-                      <p className="text-xs text-[#353430] mt-1">
-                        Every student file is uploaded straight from the browser to their Drive and shared with course faculty.
-                      </p>
-                    </div>
+                <section className={`${cardSurface} lg:col-span-6 p-6 space-y-4`}>
+                  <div>
+                    <span className="font-mono-tabular text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-700">
+                      Zero-Bloat Architecture
+                    </span>
+                    <h3 className="text-lg font-semibold mt-1.5">
+                      Google Drive Link-Only Storage Telemetry
+                    </h3>
+                    <p className="text-xs text-[#353430] mt-1">
+                      Every student file is uploaded straight from the browser to their Drive and shared with course faculty.
+                    </p>
+                  </div>
 
-                    <div className="grid grid-cols-2 gap-3 text-xs">
-                      <div className="p-3.5 rounded-xl bg-[#FAF9F6] border border-[#E5E2DC]">
-                        <div className="text-[#353430]">DB Storage per Submission</div>
-                        <div className="text-xl font-mono-tabular font-semibold text-emerald-700 mt-0.5">
-                          ~250 Bytes
-                        </div>
-                        <div className="text-[11px] text-[#44433E]">
-                          Text URL only (0 MB blobs)
-                        </div>
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <div className="p-3.5 rounded-xl bg-[#FAF9F6] border border-[#E5E2DC]">
+                      <div className="text-[#353430]">DB Storage per Submission</div>
+                      <div className="text-xl font-mono-tabular font-semibold text-emerald-700 mt-0.5">
+                        ~250 Bytes
                       </div>
-                      <div className="p-3.5 rounded-xl bg-[#FAF9F6] border border-[#E5E2DC]">
-                        <div className="text-[#353430]">Backend File Bandwidth</div>
-                        <div className="text-xl font-mono-tabular font-semibold text-emerald-700 mt-0.5">
-                          0.00 MB
-                        </div>
-                        <div className="text-[11px] text-[#44433E]">
-                          Direct Browser → Drive Link
-                        </div>
+                      <div className="text-[11px] text-[#44433E]">
+                        Text URL only (0 MB blobs)
                       </div>
                     </div>
-
-                    <div className="p-3.5 rounded-xl bg-[#FAF9F6] border border-[#E5E2DC] text-xs space-y-1">
-                      <div className="font-semibold text-[#0A0A0C]">
-                        Auto-Shared Faculty &amp; TA Recipients
+                    <div className="p-3.5 rounded-xl bg-[#FAF9F6] border border-[#E5E2DC]">
+                      <div className="text-[#353430]">Backend File Bandwidth</div>
+                      <div className="text-xl font-mono-tabular font-semibold text-emerald-700 mt-0.5">
+                        0.00 MB
                       </div>
-                      <div className="font-mono-tabular text-[11px] text-[#353430]">
-                        {workspace.auto_share_emails?.join(' · ') || 'No faculty emails'}
-                      </div>
-                    </div>
-                  </section>
-                ) : (
-                  <section className={`${cardSurface} lg:col-span-6 p-6 space-y-4`}>
-                    <div className="flex items-start justify-between gap-3 flex-wrap">
-                      <div>
-                        <span className="font-mono-tabular text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-500/12 text-emerald-800">
-                          Student Gradebook Summary
-                        </span>
-                        <h3 className="text-lg font-semibold mt-1.5 text-[#0A0A0C]">
-                          Your Assignment Grades &amp; Attendance
-                        </h3>
-                      </div>
-                      <div className="px-3 py-1.5 rounded-xl bg-[#FAF9F6] border border-[#DDD8CE] text-xs font-mono-tabular">
-                        Attendance:{' '}
-                        <strong
-                          className={
-                            perms.my_attendance_pct !== null &&
-                            perms.my_attendance_pct !== undefined &&
-                            perms.my_attendance_pct < 75
-                              ? 'text-rose-700'
-                              : 'text-emerald-700'
-                          }
-                        >
-                          {perms.my_attendance_pct !== null && perms.my_attendance_pct !== undefined
-                            ? `${perms.my_attendance_pct}%`
-                            : 'Not Synced'}
-                        </strong>
+                      <div className="text-[11px] text-[#44433E]">
+                        Direct Browser → Drive Link
                       </div>
                     </div>
+                  </div>
 
-                    {workspace.assignments.length === 0 ? (
-                      <p className="text-xs text-[#353430] py-4">
-                        No graded classwork items published yet in this course.
-                      </p>
-                    ) : (
-                      <div className="space-y-2.5">
-                        {workspace.assignments.map((asgn: any) => {
-                          const mySub = asgn.my_submission;
-                          const hasMarks =
-                            mySub &&
-                            mySub.marks_obtained !== null &&
-                            mySub.marks_obtained !== undefined;
-                          const maxM = Number(asgn.max_marks || 100);
-                          const pct =
-                            hasMarks && maxM > 0
-                              ? Math.round((Number(mySub.marks_obtained) / maxM) * 100)
-                              : null;
-
-                          return (
-                            <div
-                              key={asgn.id}
-                              className="p-3.5 rounded-xl bg-[#FAF9F6] border border-[#DDD8CE] text-xs space-y-1.5"
-                            >
-                              <div className="flex items-start justify-between gap-2 flex-wrap">
-                                <div className="min-w-0 flex-1">
-                                  <div className="font-semibold text-sm text-[#0A0A0C] truncate">
-                                    {asgn.title}
-                                  </div>
-                                  <div className="font-mono-tabular text-[11px] text-[#353430]">
-                                    {asgn.assignment_type} · Max {maxM} marks
-                                    {asgn.due_at
-                                      ? ` · Due ${new Date(asgn.due_at).toLocaleDateString()}`
-                                      : ''}
-                                  </div>
-                                </div>
-
-                                {hasMarks ? (
-                                  <span className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-mono-tabular font-semibold shrink-0">
-                                    {mySub.marks_obtained} / {maxM}
-                                    {pct !== null ? ` (${pct}%)` : ''}
-                                  </span>
-                                ) : mySub ? (
-                                  <span className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-900 font-semibold shrink-0">
-                                    Turned In · Pending Grade
-                                  </span>
-                                ) : (
-                                  <span className="px-2.5 py-1 rounded-lg bg-rose-100 text-rose-800 font-semibold shrink-0">
-                                    Not Submitted
-                                  </span>
-                                )}
-                              </div>
-
-                              {mySub?.feedback && (
-                                <p className="p-2.5 rounded-lg bg-white border border-[#E5E2DC] text-[#353430] leading-relaxed">
-                                  <strong className="text-[#0A0A0C]">
-                                    {mySub.graded_by_name
-                                      ? `${mySub.graded_by_name}: `
-                                      : 'Feedback: '}
-                                  </strong>
-                                  {mySub.feedback}
-                                </p>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </section>
-                )}
+                  <div className="p-3.5 rounded-xl bg-[#FAF9F6] border border-[#E5E2DC] text-xs space-y-1">
+                    <div className="font-semibold text-[#0A0A0C]">
+                      Auto-Shared Faculty &amp; TA Recipients
+                    </div>
+                    <div className="font-mono-tabular text-[11px] text-[#353430]">
+                      {workspace.auto_share_emails?.join(' · ') || 'No faculty emails'}
+                    </div>
+                  </div>
+                </section>
               </div>
+              )}
               </div>
             )}
           </>
@@ -2695,7 +2750,7 @@ const ClassroomPage: React.FC = () => {
       <ClassroomModals
         workspace={workspace}
         off={off}
-        perms={perms}
+        perms={effectivePerms}
         user={user}
         activeId={activeId}
         inputSurface={inputSurface}

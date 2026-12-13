@@ -12,6 +12,28 @@ const inflateAsync = promisify(zlib.inflate);
 
 const resolvedPathCache = new Map();
 const inFlightAuraDownloads = new Map();
+const inFlightCacheWrites = new Map();
+
+async function writeCacheFileAtomic(targetPath, buffer) {
+  const existing = inFlightCacheWrites.get(targetPath);
+  if (existing) return existing;
+
+  const p = (async () => {
+    const tmpPath = `${targetPath}.tmp_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      await fs.promises.writeFile(tmpPath, buffer);
+      await fs.promises.rename(tmpPath, targetPath);
+    } catch (err) {
+      await fs.promises.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  })().finally(() => {
+    inFlightCacheWrites.delete(targetPath);
+  });
+
+  inFlightCacheWrites.set(targetPath, p);
+  return p;
+}
 const pendingDownloadCounts = new Map();
 const recentDownloadByIpPaper = new Map();
 
@@ -54,12 +76,15 @@ export async function flushPendingDownloadCounts() {
   pendingDownloadCounts.clear();
   try {
     const db = await getDb();
-    for (const [paperId, delta] of entries) {
-      await db.query(
-        'UPDATE papers SET download_count = COALESCE(download_count, 0) + $1 WHERE id = $2',
-        [delta, paperId]
-      );
-    }
+    const ids = entries.map(([paperId]) => Number(paperId));
+    const deltas = entries.map(([, delta]) => Number(delta));
+    await db.query(
+      `UPDATE papers p
+       SET download_count = COALESCE(p.download_count, 0) + v.cnt
+       FROM (SELECT unnest($1::int[]) AS id, unnest($2::int[]) AS cnt) v
+       WHERE p.id = v.id`,
+      [ids, deltas]
+    );
   } catch {}
 }
 
@@ -151,7 +176,7 @@ export async function resolveOrFetchPdfDiskInfo(paper) {
         try {
           const compressed = await fs.promises.readFile(binCandidate);
           const pdfBuf = await inflateAsync(compressed);
-          await fs.promises.writeFile(inflatedCachePath, pdfBuf);
+          await writeCacheFileAtomic(inflatedCachePath, pdfBuf);
           const info = { diskPath: inflatedCachePath, fileSize: pdfBuf.length };
           resolvedPathCache.set(cacheKey, info);
           return info;
@@ -179,7 +204,7 @@ export async function resolveOrFetchPdfDiskInfo(paper) {
         const rawBlob = Buffer.from(blobRes.rows[0].file_blob);
         const pdfBuf =
           rawBlob[0] === 0x25 && rawBlob[1] === 0x50 ? rawBlob : await inflateAsync(rawBlob);
-        await fs.promises.writeFile(dbCachePath, pdfBuf);
+        await writeCacheFileAtomic(dbCachePath, pdfBuf);
         const info = { diskPath: dbCachePath, fileSize: pdfBuf.length };
         resolvedPathCache.set(cacheKey, info);
         return info;

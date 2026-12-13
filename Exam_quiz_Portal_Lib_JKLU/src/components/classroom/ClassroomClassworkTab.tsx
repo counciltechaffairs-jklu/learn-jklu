@@ -1,4 +1,5 @@
 import React from 'react';
+import { Link } from 'react-router-dom';
 import {
   CheckCircle2,
   Clock,
@@ -51,6 +52,10 @@ export interface ClassroomClassworkTabProps {
       due_at: string;
       max_marks: string;
       allow_late: boolean;
+      topic_module: string;
+      late_penalty_pct_per_day: string;
+      grace_minutes: string;
+      target_sections: string[];
     }>
   >;
   setGroupModalAsgn: React.Dispatch<React.SetStateAction<any | null>>;
@@ -66,6 +71,37 @@ export interface ClassroomClassworkTabProps {
   setGradeFeedback: React.Dispatch<React.SetStateAction<string>>;
   showToast: (text: string, type?: 'success' | 'error') => void;
 }
+
+const formatLocalDateTimeInput = (iso?: string | null): string => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+const formatUploadModeLabel = (mode?: string | null): string => {
+  switch (String(mode || '').toUpperCase()) {
+    case 'GOOGLE_DRIVE_AUTO':
+      return 'Google Drive';
+    case 'NATIVE_UPLOAD':
+      return 'Uploaded File';
+    case 'EXCEL_SHEET':
+      return 'Marks Sheet Entry';
+    case 'IN_PORTAL_QUIZ':
+      return 'Portal Quiz';
+    default:
+      return 'Direct Link';
+  }
+};
+
+const isNativeSubmission = (sub: any): boolean =>
+  Boolean(
+    sub &&
+      (sub.upload_mode === 'NATIVE_UPLOAD' ||
+        sub.has_native_file ||
+        String(sub.submission_url || '').includes('/classroom/submissions/'))
+  );
 
 export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
   workspace,
@@ -88,11 +124,24 @@ export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
   setEditAsgnForm,
   setGroupModalAsgn,
   setDrawerTarget,
-  setGradingSub,
-  setGradeMarks,
-  setGradeFeedback,
+  setGradingSub: _setGradingSub,
+  setGradeMarks: _setGradeMarks,
+  setGradeFeedback: _setGradeFeedback,
   showToast,
 }) => {
+  const [subStatusFilter, setSubStatusFilter] = React.useState<Record<number, 'ALL' | 'UNGRADED'>>({});
+
+  const handleOpenNativeSubmission = async (subId: number) => {
+    try {
+      const rawBlob = await classroomApi.getSubmissionFileBlob(subId);
+      const blobUrl = window.URL.createObjectURL(rawBlob);
+      window.open(blobUrl, '_blank', 'noopener,noreferrer');
+      setTimeout(() => window.URL.revokeObjectURL(blobUrl), 60000);
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Could not load uploaded submission file', 'error');
+    }
+  };
+
   return (
               <div className="space-y-6">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -344,11 +393,16 @@ export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
                                       setEditAsgnForm({
                                         title: asgn.title || '',
                                         description: asgn.description || '',
-                                        due_at: asgn.due_at
-                                          ? new Date(asgn.due_at).toISOString().slice(0, 16)
-                                          : '',
+                                        due_at: formatLocalDateTimeInput(asgn.due_at),
                                         max_marks: String(asgn.max_marks ?? 100),
                                         allow_late: asgn.allow_late !== false,
+                                        topic_module: asgn.topic_module || '',
+                                        late_penalty_pct_per_day: String(asgn.late_penalty_pct_per_day ?? 0),
+                                        grace_minutes: String(asgn.grace_minutes ?? 0),
+                                        target_sections:
+                                          Array.isArray(asgn.target_sections) && asgn.target_sections.length > 0
+                                            ? asgn.target_sections
+                                            : ['ALL'],
                                       });
                                     }}
                                     aria-label="Edit assignment"
@@ -518,13 +572,7 @@ export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
                               <div className="flex items-center gap-2">
                                 <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                                 <span className="font-semibold">
-                                  Your Submission (
-                                  {mySub.upload_mode === 'GOOGLE_DRIVE_AUTO'
-                                    ? 'Google Drive Auto-Share'
-                                    : mySub.upload_mode === 'EXCEL_SHEET'
-                                    ? 'Faculty Marks Sheet'
-                                    : 'Direct Link'}
-                                  )
+                                  Your Submission ({formatUploadModeLabel(mySub.upload_mode)})
                                 </span>
                               </div>
                               {mySub.marks_obtained !== null && mySub.marks_obtained !== undefined ? (
@@ -546,6 +594,16 @@ export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
                                     {mySub.file_name || 'Evaluated via Faculty Marks Sheet'}
                                   </span>
                                 </span>
+                              ) : isNativeSubmission(mySub) ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenNativeSubmission(mySub.id)}
+                                  className="inline-flex items-center gap-1.5 font-medium text-[#896ABD] dark:text-[#C084FC] hover:underline break-all text-left"
+                                >
+                                  <Link2 className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{mySub.file_name || 'Open Uploaded File'}</span>
+                                  <ExternalLink className="w-3 h-3 shrink-0" />
+                                </button>
                               ) : safeExternalUrl(mySub.submission_url) ? (
                                 <a
                                   href={safeExternalUrl(mySub.submission_url)}
@@ -576,7 +634,18 @@ export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
                                 <strong>Feedback ({mySub.graded_by_name}):</strong> {mySub.feedback}
                               </div>
                             )}
-                            <div className="pt-1 flex justify-end">
+                            <div className="pt-1 flex flex-wrap justify-end gap-2">
+                              {mySub.marks_obtained !== null &&
+                                mySub.marks_obtained !== undefined &&
+                                asgn.grades_published !== false &&
+                                asgn.reeval_enabled !== false && (
+                                  <Link
+                                    to={`/classroom/${off.id}?tab=tcs_gradebook`}
+                                    className="px-2.5 py-1 rounded-lg border border-[#E04F33]/40 bg-[#E04F33]/10 hover:bg-[#E04F33]/20 text-[11px] font-semibold text-[#B93820]"
+                                  >
+                                    Request Re-evaluation
+                                  </Link>
+                                )}
                               <button
                                 type="button"
                                 onClick={() => setDrawerTarget({ asgn, sub: mySub, canGrade: false })}
@@ -622,13 +691,66 @@ export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
                         )}
 
                         {/* Professor / TA View: All Student Drive Link Submissions */}
-                        {perms.can_grade && asgn.submissions && asgn.submissions.length > 0 && (
+                        {perms.can_grade && asgn.submissions && asgn.submissions.length > 0 && (() => {
+                          const mode = subStatusFilter[asgn.id] || 'ALL';
+                          const filteredSubs = asgn.submissions.filter((sub: any) => {
+                            if (
+                              sectionViewFilter &&
+                              sectionViewFilter !== 'ALL' &&
+                              sub.student_section &&
+                              String(sub.student_section).toLowerCase() !== sectionViewFilter.toLowerCase()
+                            ) {
+                              return false;
+                            }
+                            if (
+                              mode === 'UNGRADED' &&
+                              sub.marks_obtained !== null &&
+                              sub.marks_obtained !== undefined
+                            ) {
+                              return false;
+                            }
+                            return true;
+                          });
+                          return (
                           <div className="pt-3 border-t border-[#E5E2DC]/80 dark:border-white/10 space-y-2.5">
-                            <div className="text-xs font-mono-tabular uppercase tracking-wider text-[#5C5B57] dark:text-[#8E8D88] font-semibold">
-                              Student Submissions ({asgn.submissions.length})
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="text-xs font-mono-tabular uppercase tracking-wider text-[#5C5B57] dark:text-[#8E8D88] font-semibold">
+                                Student Submissions ({filteredSubs.length}
+                                {filteredSubs.length !== asgn.submissions.length
+                                  ? ` of ${asgn.submissions.length}`
+                                  : ''})
+                              </div>
+                              <div className="flex items-center gap-1.5 text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSubStatusFilter((prev) => ({ ...prev, [asgn.id]: 'ALL' }))
+                                  }
+                                  className={`px-2 py-0.5 rounded-md font-semibold border ${
+                                    mode === 'ALL'
+                                      ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
+                                      : 'bg-white text-[#5C5B57] border-[#DDD8CE]'
+                                  }`}
+                                >
+                                  All
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSubStatusFilter((prev) => ({ ...prev, [asgn.id]: 'UNGRADED' }))
+                                  }
+                                  className={`px-2 py-0.5 rounded-md font-semibold border ${
+                                    mode === 'UNGRADED'
+                                      ? 'bg-[#E04F33] text-white border-[#E04F33]'
+                                      : 'bg-white text-[#5C5B57] border-[#DDD8CE]'
+                                  }`}
+                                >
+                                  Ungraded
+                                </button>
+                              </div>
                             </div>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                              {asgn.submissions.map((sub: any) => (
+                              {filteredSubs.map((sub: any) => (
                                 <div
                                   key={sub.id}
                                   className="p-3.5 rounded-xl bg-[#FAF9F6] dark:bg-white/[0.03] border border-[#E5E2DC]/80 dark:border-white/10 text-xs flex items-center justify-between gap-3"
@@ -643,8 +765,22 @@ export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
                                           {sub.student_section}
                                         </span>
                                       )}
+                                      {sub.group_name && (
+                                        <span className="px-1.5 py-0.5 rounded bg-[#896ABD]/12 text-[#5B3B96] font-mono-tabular text-[10px] font-semibold">
+                                          {sub.group_name}
+                                        </span>
+                                      )}
                                     </div>
-                                    {safeExternalUrl(sub.submission_url) ? (
+                                    {isNativeSubmission(sub) ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenNativeSubmission(sub.id)}
+                                        className="text-[#896ABD] dark:text-[#C084FC] hover:underline inline-flex items-center gap-1 truncate max-w-full text-left"
+                                      >
+                                        <Link2 className="w-3 h-3 shrink-0" />
+                                        <span className="truncate">{sub.file_name || 'Open Uploaded File'}</span>
+                                      </button>
+                                    ) : safeExternalUrl(sub.submission_url) ? (
                                       <a
                                         href={safeExternalUrl(sub.submission_url)}
                                         target="_blank"
@@ -660,7 +796,7 @@ export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
                                       </span>
                                     )}
                                     <div className="text-[10px] font-mono-tabular text-[#5C5B57] dark:text-[#8E8D88]">
-                                      {sub.upload_mode} · {sub.shared_with_prof ? 'Shared' : 'Link'}
+                                      {formatUploadModeLabel(sub.upload_mode)} · {sub.shared_with_prof ? 'Shared' : 'Link'}
                                       {sub.file_sha256 ? ` · SHA-256: ${String(sub.file_sha256).slice(0, 10)}…` : ''}
                                     </div>
                                   </div>
@@ -678,22 +814,6 @@ export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
                                         onClick={() =>
                                           setDrawerTarget({ asgn, sub, canGrade: true })
                                         }
-                                        className="px-2.5 py-1.5 rounded-lg border border-[#DDD8CE] bg-white hover:border-[#896ABD] text-[11px] font-semibold"
-                                      >
-                                        Inspect
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setGradingSub({ ...sub, max_marks: asgn.max_marks });
-                                          setGradeMarks(
-                                            sub.marks_obtained !== null &&
-                                              sub.marks_obtained !== undefined
-                                              ? String(sub.marks_obtained)
-                                              : ''
-                                          );
-                                          setGradeFeedback(sub.feedback || '');
-                                        }}
                                         className="px-3 py-1.5 rounded-lg bg-[#0A0A0C] dark:bg-[#F5F4F0] text-[#FAF9F6] dark:text-[#0A0A0C] hover:bg-[#E04F33] dark:hover:bg-[#E04F33] dark:hover:text-white font-semibold shrink-0"
                                       >
                                         {sub.marks_obtained !== null &&
@@ -707,7 +827,8 @@ export const ClassroomClassworkTab: React.FC<ClassroomClassworkTabProps> = ({
                               ))}
                             </div>
                           </div>
-                        )}
+                          );
+                        })()}
                       </article>
                     );
                   })

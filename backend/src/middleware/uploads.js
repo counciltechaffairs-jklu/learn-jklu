@@ -4,6 +4,53 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { STORAGE_PAPERS_DIR, STORAGE_USERS_DIR } from '../config/env.js';
 
+export function detectSafeBufferMime(buffer, filename = '') {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+  const ext = path.extname(String(filename || '')).toLowerCase();
+
+  if (buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-') {
+    return { mime: 'application/pdf', allowInline: true };
+  }
+  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { mime: 'image/png', allowInline: true };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mime: 'image/jpeg', allowInline: true };
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mime: 'image/webp', allowInline: true };
+  }
+  if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05)) {
+    if (ext === '.docx') {
+      return {
+        mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        allowInline: false,
+      };
+    }
+    if (ext === '.xlsx') {
+      return {
+        mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        allowInline: false,
+      };
+    }
+    if (ext === '.pptx') {
+      return {
+        mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        allowInline: false,
+      };
+    }
+    return { mime: 'application/zip', allowInline: false };
+  }
+  if (['.txt', '.py', '.cpp', '.c', '.csv', '.ipynb'].includes(ext)) {
+    return { mime: ext === '.csv' ? 'text/csv; charset=utf-8' : 'text/plain; charset=utf-8', allowInline: false };
+  }
+  return { mime: 'application/octet-stream', allowInline: false };
+}
+
 export async function validateUploadedFileMagic(filePath, allowedKinds = ['pdf', 'png', 'jpeg', 'webp']) {
   let fh;
   try {

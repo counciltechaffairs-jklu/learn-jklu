@@ -43,6 +43,10 @@ function colRefToIndex(ref) {
   return Math.max(0, idx - 1);
 }
 
+const MAX_XLSX_XML_BYTES = 15 * 1024 * 1024;
+const MAX_XLSX_ROWS = 5000;
+const MAX_XLSX_COLS = 100;
+
 function parseSharedStrings(xml) {
   if (!xml) return [];
   const items = [];
@@ -76,6 +80,9 @@ function parseWorksheetMatrix(xml, sharedStrings) {
       const typeMatch = /\bt="([^"]+)"/.exec(attrs);
       const cellType = typeMatch ? typeMatch[1] : 'n';
       const colIdx = refMatch ? colRefToIndex(refMatch[1]) : cells.length;
+      if (colIdx >= MAX_XLSX_COLS) {
+        throw new Error(`Spreadsheet exceeds maximum allowed ${MAX_XLSX_COLS} columns.`);
+      }
 
       let value = '';
       if (cellType === 'inlineStr') {
@@ -103,6 +110,9 @@ function parseWorksheetMatrix(xml, sharedStrings) {
       cells[colIdx] = value;
     }
     if (cells.some((c) => c !== '')) {
+      if (rows.length >= MAX_XLSX_ROWS) {
+        throw new Error(`Spreadsheet exceeds maximum allowed ${MAX_XLSX_ROWS} rows.`);
+      }
       rows.push(cells);
     }
   }
@@ -251,14 +261,30 @@ export async function buildXlsxBuffer({
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 
+async function readZipEntryTextBounded(zipEntry, maxBytes, tracker) {
+  if (!zipEntry) return '';
+  const declared = Number(zipEntry._data?.uncompressedSize || 0);
+  if (declared > 0 && tracker.total + declared > maxBytes) {
+    throw new Error('Uploaded .xlsx file exceeds safe decompressed size limit.');
+  }
+  const text = await zipEntry.async('string');
+  const actualBytes = Buffer.byteLength(text, 'utf8');
+  tracker.total += actualBytes;
+  if (tracker.total > maxBytes) {
+    throw new Error('Uploaded .xlsx file exceeds safe decompressed size limit.');
+  }
+  return text;
+}
+
 /**
  * Parses an .xlsx workbook Buffer into a raw 2D array of non-empty cell rows.
  */
 export async function parseXlsxBufferToMatrix(buffer) {
   const zip = await JSZip.loadAsync(buffer);
+  const tracker = { total: 0 };
   const sharedFile = zip.file('xl/sharedStrings.xml');
   const sharedStrings = sharedFile
-    ? parseSharedStrings(await sharedFile.async('string'))
+    ? parseSharedStrings(await readZipEntryTextBounded(sharedFile, MAX_XLSX_XML_BYTES, tracker))
     : [];
 
   const sheetCandidates = Object.keys(zip.files)
@@ -269,7 +295,11 @@ export async function parseXlsxBufferToMatrix(buffer) {
     throw new Error('No worksheet found inside the uploaded .xlsx workbook');
   }
 
-  const sheetXml = await zip.file(sheetCandidates[0]).async('string');
+  const sheetXml = await readZipEntryTextBounded(
+    zip.file(sheetCandidates[0]),
+    MAX_XLSX_XML_BYTES,
+    tracker
+  );
   return parseWorksheetMatrix(sheetXml, sharedStrings);
 }
 

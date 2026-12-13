@@ -93,16 +93,32 @@ export const GoogleCalendarSyncBar: React.FC<{
   );
 };
 
+const seenAnnouncementCache = new Set<number>();
+
 export const AnnouncementSeenByChip: React.FC<{
   announcementId: number;
   isStaff: boolean;
-}> = ({ announcementId, isStaff }) => {
-  const [info, setInfo] = useState<{ seen_count: number; viewers: any[] } | null>(null);
+  initialSeenCount?: number;
+  skipAutoMark?: boolean;
+}> = ({ announcementId, isStaff, initialSeenCount, skipAutoMark = false }) => {
+  const [info, setInfo] = useState<{ seen_count: number; viewers: any[] } | null>(
+    typeof initialSeenCount === 'number' ? { seen_count: initialSeenCount, viewers: [] } : null
+  );
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
+    if (typeof initialSeenCount === 'number') {
+      setInfo((prev) =>
+        prev ? { ...prev, seen_count: initialSeenCount } : { seen_count: initialSeenCount, viewers: [] }
+      );
+    }
+  }, [initialSeenCount]);
+
+  useEffect(() => {
+    if (skipAutoMark || seenAnnouncementCache.has(announcementId)) return;
+    seenAnnouncementCache.add(announcementId);
     classroomApi.markAnnouncementSeen(announcementId).catch(() => {});
-  }, [announcementId]);
+  }, [announcementId, skipAutoMark]);
 
   const loadViewers = async () => {
     if (!isStaff) return;
@@ -157,6 +173,7 @@ export const StreamPollsSection: React.FC<{
   allowedSections: string[];
   isUnrestricted: boolean;
   sectionViewFilter: string;
+  previewSection?: string | null;
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }> = ({
   offeringId,
@@ -164,6 +181,7 @@ export const StreamPollsSection: React.FC<{
   allowedSections,
   isUnrestricted,
   sectionViewFilter,
+  previewSection,
   onToast,
 }) => {
   const [polls, setPolls] = useState<any[]>([]);
@@ -174,14 +192,14 @@ export const StreamPollsSection: React.FC<{
 
   const loadPolls = async () => {
     try {
-      const data = await classroomApi.listPolls(offeringId);
+      const data = await classroomApi.listPolls(offeringId, previewSection);
       setPolls(data?.polls || []);
     } catch {}
   };
 
   useEffect(() => {
     loadPolls();
-  }, [offeringId]);
+  }, [offeringId, previewSection]);
 
   const handleCreatePoll = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -270,7 +288,7 @@ export const StreamPollsSection: React.FC<{
               onChange={(e) => setTargetSec(e.target.value)}
               className="px-2.5 py-1.5 rounded-lg border border-[#DDD8CE] bg-white font-mono-tabular"
             >
-              {(isUnrestricted || allowedSections.includes('ALL') || true) && (
+              {(isUnrestricted || allowedSections.includes('ALL')) && (
                 <option value="ALL">All Sections</option>
               )}
               {allowedSections
@@ -302,13 +320,17 @@ export const StreamPollsSection: React.FC<{
                 {p.is_closed && ' · Closed'}
               </div>
             </div>
-            {p.can_manage && (
+            {canCreate && p.can_manage && (
               <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={async () => {
-                    await classroomApi.closePoll(p.id);
-                    await loadPolls();
+                    try {
+                      await classroomApi.closePoll(p.id);
+                      await loadPolls();
+                    } catch (err: any) {
+                      onToast(err?.response?.data?.detail || 'Could not toggle poll', 'error');
+                    }
                   }}
                   title={p.is_closed ? 'Reopen poll' : 'Close poll'}
                   className="p-1 rounded border border-[#DDD8CE] bg-white"
@@ -318,8 +340,12 @@ export const StreamPollsSection: React.FC<{
                 <button
                   type="button"
                   onClick={async () => {
-                    await classroomApi.deletePoll(p.id);
-                    await loadPolls();
+                    try {
+                      await classroomApi.deletePoll(p.id);
+                      await loadPolls();
+                    } catch (err: any) {
+                      onToast(err?.response?.data?.detail || 'Could not delete poll', 'error');
+                    }
                   }}
                   className="p-1 rounded border border-rose-500/25 text-rose-600 bg-white"
                 >
@@ -371,26 +397,33 @@ export const StreamPollsSection: React.FC<{
 export const OfficeHoursSection: React.FC<{
   offeringId: number;
   isStaff: boolean;
+  previewSection?: string | null;
   onToast: (msg: string, type?: 'success' | 'error') => void;
-}> = ({ offeringId, isStaff, onToast }) => {
+}> = ({ offeringId, isStaff, previewSection, onToast }) => {
+  const effectiveStaff = isStaff && !previewSection;
   const [slots, setSlots] = useState<any[]>([]);
+  const [topicMap, setTopicMap] = useState<Record<number, string>>({});
   const [form, setForm] = useState({ location: 'Cabin / Google Meet', starts_at: '', ends_at: '', max_bookings: '2' });
 
   const loadSlots = async () => {
     try {
-      const data = await classroomApi.listOfficeHours(offeringId);
+      const data = await classroomApi.listOfficeHours(offeringId, previewSection);
       setSlots(data?.slots || []);
     } catch {}
   };
 
   useEffect(() => {
     loadSlots();
-  }, [offeringId]);
+  }, [offeringId, previewSection]);
 
   const handleAddSlot = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await classroomApi.createOfficeHour(offeringId, form);
+      await classroomApi.createOfficeHour(offeringId, {
+        ...form,
+        starts_at: new Date(form.starts_at).toISOString(),
+        ends_at: new Date(form.ends_at).toISOString(),
+      });
       onToast('Office hour slot published', 'success');
       setForm({ location: 'Cabin / Google Meet', starts_at: '', ends_at: '', max_bookings: '2' });
       await loadSlots();
@@ -413,7 +446,7 @@ export const OfficeHoursSection: React.FC<{
         </div>
       </div>
 
-      {isStaff && (
+      {effectiveStaff && (
         <form onSubmit={handleAddSlot} className="grid grid-cols-1 sm:grid-cols-5 gap-2 p-3 rounded-xl bg-[#FAF9F6] border border-[#E5E2DC]">
           <input
             type="text"
@@ -457,63 +490,107 @@ export const OfficeHoursSection: React.FC<{
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {slots.map((s) => (
-            <div key={`oh-${s.id}`} className="p-3.5 rounded-xl border border-[#E5E2DC] bg-[#FAF9F6] flex items-center justify-between gap-3">
-              <div className="space-y-0.5 min-w-0">
-                <div className="font-semibold text-[#0A0A0C] truncate">
-                  {s.professor_name} · {s.location}
+            <div key={`oh-${s.id}`} className="p-3.5 rounded-xl border border-[#E5E2DC] bg-[#FAF9F6] space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-semibold text-[#0A0A0C] truncate">
+                    {s.professor_name} · {s.location}
+                  </div>
+                  <div className="font-mono-tabular text-[11px] text-[#5C5B57]">
+                    {new Date(s.starts_at).toLocaleString()} – {new Date(s.ends_at).toLocaleTimeString()}
+                  </div>
+                  <div className="text-[11px] text-[#896ABD] flex items-center gap-1">
+                    <Users className="w-3 h-3" />
+                    <span>
+                      {s.booked_count}/{s.max_bookings} booked
+                    </span>
+                  </div>
                 </div>
-                <div className="font-mono-tabular text-[11px] text-[#5C5B57]">
-                  {new Date(s.starts_at).toLocaleString()} – {new Date(s.ends_at).toLocaleTimeString()}
-                </div>
-                <div className="text-[11px] text-[#896ABD] flex items-center gap-1">
-                  <Users className="w-3 h-3" />
-                  <span>
-                    {s.booked_count}/{s.max_bookings} booked
-                  </span>
-                </div>
-              </div>
-              {!isStaff ? (
-                s.my_booking ? (
+                {effectiveStaff ? (
                   <button
                     type="button"
                     onClick={async () => {
-                      await classroomApi.cancelOfficeHourBooking(s.id);
-                      onToast('Booking cancelled', 'success');
-                      await loadSlots();
+                      try {
+                        await classroomApi.deleteOfficeHour(s.id);
+                        await loadSlots();
+                      } catch (err: any) {
+                        onToast(err?.response?.data?.detail || 'Could not remove slot', 'error');
+                      }
                     }}
-                    className="px-3 py-1.5 rounded-lg border border-rose-500/30 text-rose-700 font-semibold"
+                    className="p-1.5 rounded-lg border border-rose-500/25 text-rose-600 bg-white shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                ) : s.my_booking ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await classroomApi.cancelOfficeHourBooking(s.id);
+                        onToast('Booking cancelled', 'success');
+                        await loadSlots();
+                      } catch (err: any) {
+                        onToast(err?.response?.data?.detail || 'Could not cancel booking', 'error');
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg border border-rose-500/30 text-rose-700 font-semibold shrink-0"
                   >
                     Cancel Slot
                   </button>
-                ) : (
+                ) : null}
+              </div>
+
+              {!effectiveStaff && !s.my_booking && (
+                <div className="flex items-center gap-1.5 pt-1">
+                  <input
+                    type="text"
+                    placeholder="Doubt topic (optional)..."
+                    value={topicMap[s.id] || ''}
+                    onChange={(e) => setTopicMap({ ...topicMap, [s.id]: e.target.value })}
+                    className="flex-1 px-2.5 py-1 rounded-lg border border-[#DDD8CE] bg-white"
+                  />
                   <button
                     type="button"
                     disabled={s.booked_count >= s.max_bookings}
                     onClick={async () => {
                       try {
-                        await classroomApi.bookOfficeHour(s.id, 'Course Doubt');
+                        await classroomApi.bookOfficeHour(
+                          s.id,
+                          (topicMap[s.id] || '').trim() || 'Course Doubt'
+                        );
+                        setTopicMap({ ...topicMap, [s.id]: '' });
                         onToast('Office hour slot booked!', 'success');
                         await loadSlots();
                       } catch (err: any) {
                         onToast(err?.response?.data?.detail || 'Slot unavailable', 'error');
                       }
                     }}
-                    className="px-3 py-1.5 rounded-lg bg-[#E04F33] text-white font-semibold disabled:opacity-50"
+                    className="px-3 py-1 rounded-lg bg-[#E04F33] text-white font-semibold disabled:opacity-50 shrink-0"
                   >
                     {s.booked_count >= s.max_bookings ? 'Full' : 'Book Slot'}
                   </button>
-                )
-              ) : (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await classroomApi.deleteOfficeHour(s.id);
-                    await loadSlots();
-                  }}
-                  className="p-1.5 rounded-lg border border-rose-500/25 text-rose-600 bg-white"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                </div>
+              )}
+
+              {effectiveStaff && Array.isArray(s.bookings) && s.bookings.length > 0 && (
+                <div className="pt-2 border-t border-[#E5E2DC] space-y-1">
+                  <div className="text-[10px] font-mono-tabular uppercase text-[#5C5B57] font-semibold">
+                    Booked Students
+                  </div>
+                  {s.bookings.map((b: any, idx: number) => (
+                    <div
+                      key={b.id || idx}
+                      className="px-2 py-1 rounded bg-white border border-[#E5E2DC] flex items-center justify-between gap-2 text-[11px]"
+                    >
+                      <span className="font-medium text-[#0A0A0C] truncate">
+                        {b.student_name || b.student_email}
+                      </span>
+                      {b.topic && (
+                        <span className="text-[#5B3B96] truncate max-w-[160px]">{b.topic}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           ))}

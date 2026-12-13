@@ -71,9 +71,12 @@ async function isValidPdfFile(filePath) {
 router.get('/papers/public/all', catalogBulkLimiter, async (req, res) => {
   const allPapers = await getApprovedCatalogIndex();
   const { items } = executeSmartCatalogSearch(allPapers, req.query);
+  const limit = Math.min(2000, parsePositiveInt(req.query.limit) || 2000);
+  const offset = Math.max(0, Number(req.query.offset) || 0);
+  res.setHeader('X-Total-Count', String(items.length));
   res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=3600');
   res.setHeader('CDN-Cache-Control', 'public, s-maxage=300, stale-while-revalidate=3600');
-  res.json(items);
+  res.json(items.slice(offset, offset + limit));
 });
 
 router.get('/papers/public', async (req, res) => {
@@ -103,10 +106,13 @@ router.get('/papers/public', async (req, res) => {
   });
 });
 
-router.get('/papers/pending', requirePaperAdmin, async (_req, res) => {
+router.get('/papers/pending', requirePaperAdmin, async (req, res) => {
   const db = await getDb();
+  const limit = Math.min(500, parsePositiveInt(req.query.limit) || 200);
+  const offset = Math.max(0, Number(req.query.offset) || 0);
   const result = await db.query(
-    `${PAPER_SELECT_SQL} WHERE UPPER(p.status) = 'PENDING' ORDER BY p.uploaded_at DESC`
+    `${PAPER_SELECT_SQL} WHERE UPPER(p.status) = 'PENDING' ORDER BY p.uploaded_at DESC LIMIT $1 OFFSET $2`,
+    [limit, offset]
   );
   res.json(result.rows.map((r) => formatPaperResponse(r, true)));
 });
@@ -338,13 +344,18 @@ router.post('/papers/bulk-upload', requirePaperAdmin, uploadLimiter, paperUpload
     const department = String(req.body.department || 'B.TECH').toUpperCase();
     const paperType = String(req.body.paper_type || 'ENDTERM').toUpperCase();
 
-    // Compress files asynchronously before starting DB transaction
-    const preparedFiles = await Promise.all(
-      files.map(async (file) => ({
-        file,
-        compressedBlob: await deflateAsync(await fs.promises.readFile(file.path)),
-      }))
-    );
+    // Compress files in bounded batches of 5 to avoid 1 GB simultaneous RAM spikes
+    const preparedFiles = [];
+    for (let i = 0; i < files.length; i += 5) {
+      const batch = files.slice(i, i + 5);
+      const batchResults = await Promise.all(
+        batch.map(async (file) => ({
+          file,
+          compressedBlob: await deflateAsync(await fs.promises.readFile(file.path)),
+        }))
+      );
+      preparedFiles.push(...batchResults);
+    }
 
     const createdIds = await withTransaction(db, async (tx) => {
       const ids = [];
@@ -411,9 +422,10 @@ router.post('/papers/bulk-upload', requirePaperAdmin, uploadLimiter, paperUpload
       ids: createdIds,
     });
   } catch (err) {
-    for (const f of req.files || []) fs.unlink(f.path, () => {});
     console.error('[Bulk Upload Error]', err);
     res.status(500).json({ detail: 'Bulk upload failed' });
+  } finally {
+    for (const f of req.files || []) fs.unlink(f.path, () => {});
   }
 });
 

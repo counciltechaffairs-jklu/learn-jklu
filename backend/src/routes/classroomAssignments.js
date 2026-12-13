@@ -225,21 +225,21 @@ router.post('/classroom/offerings/:id/assignments', requireAuth, async (req, res
     startIso: dueAtIso,
   });
 
-  void notifyCourseAudience({
+  await notifyCourseAudience({
     db,
     offeringId,
     targetSections: targetRes.sections,
     eventType: 'ASSIGNMENT_CREATED',
     title: `${cCode}: New ${normType.replace(/_/g, ' ')} — ${String(title).trim()}`,
     body: `Due: ${new Date(dueAtIso).toLocaleString()} · Max Marks: ${parsedMaxMarks}${is_group_assignment ? ` · Group (max ${parsedGroupSize})` : ''}`,
-    linkPath: `/classroom?offeringId=${offeringId}`,
+    linkPath: `/classroom/${offeringId}?tab=classwork`,
     emailSubject: `[${cCode}] New Task: ${String(title).trim()} (Due ${new Date(dueAtIso).toLocaleDateString()})`,
     emailHtml: renderNotificationEmailHtml({
       courseLabel: `${cCode} · ${cName}`,
       heading: `${String(title).trim()}`,
       body: `A new ${normType.replace(/_/g, ' ').toLowerCase()} was published by ${req.user.name}.\nDue: ${new Date(dueAtIso).toLocaleString()}\nMax Marks: ${parsedMaxMarks}\n${description || ''}`,
       ctaLabel: 'Open Assignment',
-      ctaUrl: `${appOrigin}/classroom?offeringId=${offeringId}`,
+      ctaUrl: `${appOrigin}/classroom/${offeringId}?tab=classwork`,
       secondaryLabel: 'Add Due Date to Google Calendar',
       secondaryUrl: gCalUrl,
     }),
@@ -277,7 +277,7 @@ router.patch('/classroom/assignments/:id', requireAuth, async (req, res) => {
   const perms = await getCourseStaffPermissions(db, Number(asgn.offering_id), req.user);
   if (
     (!perms.can_announce && !perms.can_manage_course) ||
-    !canStaffMutateItem(perms, asgn.target_sections, asgn.created_by, req.user.id)
+    !canStaffMutateItem(perms, asgn.target_sections, asgn.created_by, req.user.id, 'announce')
   ) {
     res.status(403).json({
       detail: 'Read-only: you can view other sections, but only edit assignments in your assigned section(s) or your own shared classwork.',
@@ -285,7 +285,23 @@ router.patch('/classroom/assignments/:id', requireAuth, async (req, res) => {
     return;
   }
 
-  const { title, description, due_at, allow_late, max_marks, target_sections } = req.body;
+  const {
+    title,
+    description,
+    due_at,
+    allow_late,
+    max_marks,
+    target_sections,
+    topic_module,
+    late_penalty_pct_per_day,
+    grace_minutes,
+    resource_links,
+    tcs_ion_launch_url,
+    tcs_ion_exam_code,
+    weight_category,
+    is_group_assignment,
+    max_group_size,
+  } = req.body;
   let nextTargetsJson = null;
   if (target_sections !== undefined) {
     const targetRes = resolvePostTargetsForStaff(perms, target_sections);
@@ -297,6 +313,31 @@ router.patch('/classroom/assignments/:id', requireAuth, async (req, res) => {
     await mergeOfferingSections(db, Number(asgn.offering_id), targetRes.sections);
   }
 
+  let nextResourceLinksJson = null;
+  if (resource_links !== undefined) {
+    const resLinksCheck = validateUrlLinkList(resource_links, 'Resource link');
+    if (!resLinksCheck.ok) {
+      res.status(400).json({ detail: resLinksCheck.error });
+      return;
+    }
+    nextResourceLinksJson = JSON.stringify(resLinksCheck.value);
+  }
+
+  let hasLaunchUrl = false;
+  let nextLaunchUrl = null;
+  if (tcs_ion_launch_url !== undefined) {
+    const launchUrlCheck = validateHttpsUrl(tcs_ion_launch_url, {
+      required: false,
+      label: 'TCS iON launch URL',
+    });
+    if (!launchUrlCheck.ok) {
+      res.status(400).json({ detail: launchUrlCheck.error });
+      return;
+    }
+    hasLaunchUrl = true;
+    nextLaunchUrl = launchUrlCheck.value;
+  }
+
   let nextMaxMarks = null;
   if (max_marks !== undefined && max_marks !== null && max_marks !== '') {
     const num = Number(max_marks);
@@ -306,6 +347,47 @@ router.patch('/classroom/assignments/:id', requireAuth, async (req, res) => {
     }
     nextMaxMarks = num;
   }
+
+  let nextLatePenalty = null;
+  if (late_penalty_pct_per_day !== undefined && late_penalty_pct_per_day !== null && late_penalty_pct_per_day !== '') {
+    const p = Number(late_penalty_pct_per_day);
+    if (!Number.isFinite(p) || p < 0 || p > 100) {
+      res.status(400).json({ detail: 'late_penalty_pct_per_day must be between 0 and 100' });
+      return;
+    }
+    nextLatePenalty = p;
+  }
+
+  let nextGraceMinutes = null;
+  if (grace_minutes !== undefined && grace_minutes !== null && grace_minutes !== '') {
+    const g = Number(grace_minutes);
+    if (!Number.isFinite(g) || g < 0 || g > 1440) {
+      res.status(400).json({ detail: 'grace_minutes must be between 0 and 1440' });
+      return;
+    }
+    nextGraceMinutes = g;
+  }
+
+  let nextGroupSize = null;
+  if (max_group_size !== undefined && max_group_size !== null && max_group_size !== '') {
+    const gs = Number(max_group_size);
+    if (!Number.isFinite(gs) || gs < 2 || gs > 12) {
+      res.status(400).json({ detail: 'max_group_size must be between 2 and 12' });
+      return;
+    }
+    nextGroupSize = gs;
+  }
+
+  let nextWeightCategory = null;
+  if (weight_category !== undefined && weight_category !== null && weight_category !== '') {
+    const wc = String(weight_category).trim().toUpperCase();
+    if (!['ASSIGNMENT', 'LAB', 'QUIZ', 'PROJECT'].includes(wc)) {
+      res.status(400).json({ detail: 'weight_category must be ASSIGNMENT, LAB, QUIZ, or PROJECT' });
+      return;
+    }
+    nextWeightCategory = wc;
+  }
+
   let nextDueIso = undefined;
   if (due_at !== undefined) {
     if (!due_at) {
@@ -328,8 +410,17 @@ router.patch('/classroom/assignments/:id', requireAuth, async (req, res) => {
          allow_late = COALESCE($6, allow_late),
          max_marks = COALESCE($7, max_marks),
          target_sections = COALESCE($8::jsonb, target_sections),
+         topic_module = COALESCE($9, topic_module),
+         late_penalty_pct_per_day = COALESCE($10, late_penalty_pct_per_day),
+         grace_minutes = COALESCE($11, grace_minutes),
+         resource_links = COALESCE($12::jsonb, resource_links),
+         tcs_ion_launch_url = CASE WHEN $13 THEN $14 ELSE tcs_ion_launch_url END,
+         tcs_ion_exam_code = CASE WHEN $15 THEN $16 ELSE tcs_ion_exam_code END,
+         weight_category = COALESCE($17, weight_category),
+         is_group_assignment = COALESCE($18, is_group_assignment),
+         max_group_size = COALESCE($19, max_group_size),
          updated_at = NOW()
-     WHERE id = $9
+     WHERE id = $20
      RETURNING *`,
     [
       title !== undefined && String(title).trim() ? String(title).trim() : null,
@@ -340,6 +431,17 @@ router.patch('/classroom/assignments/:id', requireAuth, async (req, res) => {
       allow_late !== undefined ? Boolean(allow_late) : null,
       nextMaxMarks,
       nextTargetsJson,
+      topic_module !== undefined && String(topic_module).trim() ? String(topic_module).trim() : null,
+      nextLatePenalty,
+      nextGraceMinutes,
+      nextResourceLinksJson,
+      hasLaunchUrl,
+      nextLaunchUrl,
+      tcs_ion_exam_code !== undefined,
+      tcs_ion_exam_code ? String(tcs_ion_exam_code).trim() : null,
+      nextWeightCategory,
+      is_group_assignment !== undefined ? Boolean(is_group_assignment) : null,
+      nextGroupSize,
       assignmentId,
     ]
   );
@@ -581,7 +683,8 @@ router.post('/classroom/assignments/:id/submit', requireAuth, async (req, res) =
            late_penalty_applied = EXCLUDED.late_penalty_applied,
            group_id = EXCLUDED.group_id,
            submitted_at = NOW(),
-           updated_at = NOW()`,
+           updated_at = NOW()
+         WHERE assignment_submissions.marks_obtained IS NULL`,
         [
           assignmentId,
           gm.student_id,
@@ -604,13 +707,14 @@ router.post('/classroom/assignments/:id/submit', requireAuth, async (req, res) =
 
   if (isLate && !isStaff) {
     const lateText = formatLateDuration(lateMinutes);
-    void notifyCourseInstructors({
+    await notifyCourseInstructors({
       db,
       offeringId: Number(asgn.offering_id),
+      section: enrollment?.section || undefined,
       type: 'LATE_SUBMISSION',
       title: `Late submission: ${asgn.title}`,
       body: `${req.user.name} submitted "${asgn.title}" (${lateText}).`,
-      linkPath: `/classroom?offeringId=${asgn.offering_id}`,
+      linkPath: `/classroom/${asgn.offering_id}?tab=classwork`,
     });
   }
 
@@ -761,24 +865,47 @@ router.patch('/classroom/submissions/:id/grade', requireAuth, async (req, res) =
 
   if (subRow.grades_published !== false && parsedMarks !== null) {
     const appOrigin = resolveFrontendAppUrl();
-    void notifyUser({
-      db,
-      userId: subRow.student_id,
-      email: subRow.student_email,
-      offeringId,
-      type: 'SUBMISSION_GRADED',
-      title: `${subRow.course_code}: Graded — ${subRow.assignment_title}`,
-      body: `You scored ${parsedMarks}/${maxMarks}${feedback ? `. Feedback: ${feedback}` : ''}`,
-      linkPath: `/classroom?offeringId=${offeringId}`,
-      emailSubject: `[${subRow.course_code}] Graded: ${subRow.assignment_title}`,
-      emailHtml: renderNotificationEmailHtml({
-        courseLabel: `${subRow.course_code} · ${subRow.course_name}`,
-        heading: `Assignment Graded: ${subRow.assignment_title}`,
-        body: `Hi ${subRow.student_name || 'Student'},\n\nGraded by ${req.user.name}.\nScore: ${parsedMarks} / ${maxMarks}${feedback ? `\nFeedback: ${feedback}` : ''}`,
-        ctaLabel: 'View Feedback & Score',
-        ctaUrl: `${appOrigin}/classroom?offeringId=${offeringId}`,
-      }),
-    });
+    let notifyRecipients = [];
+    if (subRow.group_id) {
+      const grpRec = await db.query(
+        `SELECT agm.student_id, u.email, u.name
+         FROM assignment_group_members agm
+         JOIN users u ON u.id = agm.student_id
+         WHERE agm.group_id = $1`,
+        [subRow.group_id]
+      );
+      notifyRecipients = grpRec.rows.map((r) => ({
+        userId: Number(r.student_id),
+        email: r.email,
+        name: r.name,
+      }));
+    }
+    if (notifyRecipients.length === 0) {
+      notifyRecipients = [
+        { userId: subRow.student_id, email: subRow.student_email, name: subRow.student_name },
+      ];
+    }
+
+    for (const rec of notifyRecipients) {
+      await notifyUser({
+        db,
+        userId: rec.userId,
+        email: rec.email,
+        offeringId,
+        type: 'SUBMISSION_GRADED',
+        title: `${subRow.course_code}: Graded — ${subRow.assignment_title}`,
+        body: `You scored ${parsedMarks}/${maxMarks}${feedback ? `. Feedback: ${feedback}` : ''}`,
+        linkPath: `/classroom/${offeringId}?tab=tcs_gradebook`,
+        emailSubject: `[${subRow.course_code}] Graded: ${subRow.assignment_title}`,
+        emailHtml: renderNotificationEmailHtml({
+          courseLabel: `${subRow.course_code} · ${subRow.course_name}`,
+          heading: `Assignment Graded: ${subRow.assignment_title}`,
+          body: `Hi ${rec.name || 'Student'},\n\nGraded by ${req.user.name}.\nScore: ${parsedMarks} / ${maxMarks}${feedback ? `\nFeedback: ${feedback}` : ''}`,
+          ctaLabel: 'View Feedback & Score',
+          ctaUrl: `${appOrigin}/classroom/${offeringId}?tab=tcs_gradebook`,
+        }),
+      });
+    }
   }
 
   res.json({

@@ -251,6 +251,14 @@ export const API = {
     return apiClient.post('/change-password', { current_password, new_password });
   },
 
+  sendEmailVerificationOtp: () => {
+    return apiClient.post('/auth/send-verification-otp').then((r) => r.data);
+  },
+
+  verifyEmailOtp: (otp: string) => {
+    return apiClient.post('/auth/verify-email-otp', { otp }).then((r) => r.data);
+  },
+
   uploadIdCard: (file: File) => {
     const formData = new FormData();
     formData.append('file', file);

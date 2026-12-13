@@ -1,6 +1,7 @@
 import { getDb, withTransaction } from '../config/db.js';
 import { parsePositiveInt } from '../config/env.js';
 import { requireAuth, requireProfessorOrAdmin } from '../middleware/auth.js';
+import { uploadLimiter } from '../middleware/rateLimiters.js';
 import { rosterUpload } from '../middleware/uploads.js';
 import { parseRosterFileBuffer } from '../utils/excelRoster.js';
 import { buildXlsxBuffer, parseSpreadsheetRows } from '../utils/excelWorkbook.js';
@@ -18,6 +19,12 @@ import {
   parseCsvRfc4180,
   writeAuditLog,
 } from '../utils/security.js';
+import {
+  notifyUser,
+  renderNotificationEmailHtml,
+  resolveFrontendAppUrl,
+} from '../utils/emailService.js';
+import { getOfferingCourseMeta } from '../utils/classroomHelpers.js';
 
 const router = createAsyncRouter();
 
@@ -187,6 +194,10 @@ router.get('/classroom/offerings/:id/tcs-marks-export', requireAuth, async (req,
 
   const sectionParam = req.query.section ? normalizeSectionName(req.query.section) : 'ALL';
   const filterBySection = sectionParam && sectionParam !== 'ALL';
+  if (filterBySection && !canStaffAccessSection(perms, sectionParam)) {
+    res.status(403).json({ detail: `Read-only: you are not assigned to ${sectionParam}.` });
+    return;
+  }
 
   const [enrRes, asgnRes, subRes] = await Promise.all([
     filterBySection
@@ -202,13 +213,17 @@ router.get('/classroom/offerings/:id/tcs-marks-export', requireAuth, async (req,
       offeringId,
     ]),
     db.query(
-      `SELECT s.* FROM assignment_submissions s
+      `SELECT s.id, s.assignment_id, s.student_id, s.student_email, s.marks_obtained, s.feedback, s.graded_at
+       FROM assignment_submissions s
        JOIN classroom_assignments a ON a.id = s.assignment_id
        WHERE a.offering_id = $1`,
       [offeringId]
     ),
   ]);
 
+  const scopedEnrollments = enrRes.rows.filter((e) =>
+    canStaffAccessSection(perms, e.section || 'Sec A')
+  );
   const assignments = filterBySection
     ? asgnRes.rows.filter((a) => canStudentViewTargets(sectionParam, a.target_sections))
     : asgnRes.rows;
@@ -235,7 +250,7 @@ router.get('/classroom/offerings/:id/tcs-marks-export', requireAuth, async (req,
   const maxTotal = assignments.reduce((acc, a) => acc + Number(a.max_marks || 0), 0);
   const csvRows = [headerCols.join(',')];
 
-  for (const e of enrRes.rows) {
+  for (const e of scopedEnrollments) {
     let studentTotal = 0;
     const markCells = assignments.map((a) => {
       const key = `${Number(a.id)}:${String(e.student_email || '').toLowerCase()}`;
@@ -281,16 +296,33 @@ router.get('/classroom/offerings/:id/tcs-marks-export', requireAuth, async (req,
 /**
  * Shared transactional marksheet upsert helper used by both Excel workbook uploads and live spreadsheet saves.
  */
-async function upsertMarksEntries({ db, offeringId, gradedByName, entries, perms = null }) {
-  const [enrRes, asgnRes] = await Promise.all([
+async function upsertMarksEntries({ db, offeringId, gradedByName, graderId = null, entries, perms = null }) {
+  const [enrRes, asgnRes, existingSubRes, groupMemRes, offMeta] = await Promise.all([
     db.query(
       'SELECT * FROM course_enrollments WHERE offering_id = $1',
       [offeringId]
     ),
     db.query(
-      'SELECT id, title, max_marks, target_sections FROM classroom_assignments WHERE offering_id = $1',
+      'SELECT id, title, max_marks, target_sections, grades_published, is_group_assignment FROM classroom_assignments WHERE offering_id = $1',
       [offeringId]
     ),
+    db.query(
+      `SELECT s.id, s.assignment_id, s.student_id, s.marks_obtained, s.group_id
+       FROM assignment_submissions s
+       JOIN classroom_assignments a ON a.id = s.assignment_id
+       WHERE a.offering_id = $1`,
+      [offeringId]
+    ),
+    db.query(
+      `SELECT ag.id AS group_id, ag.assignment_id, agm.student_id, u.email, u.name, u.roll_no
+       FROM assignment_group_members agm
+       JOIN assignment_groups ag ON ag.id = agm.group_id
+       JOIN classroom_assignments ca ON ca.id = ag.assignment_id
+       JOIN users u ON u.id = agm.student_id
+       WHERE ca.offering_id = $1`,
+      [offeringId]
+    ),
+    getOfferingCourseMeta(db, offeringId),
   ]);
 
   const byEmail = new Map();
@@ -321,10 +353,31 @@ async function upsertMarksEntries({ db, offeringId, gradedByName, entries, perms
     assignmentMap.set(Number(a.id), a);
   }
 
+  const existingSubMap = new Map();
+  for (const s of existingSubRes.rows) {
+    existingSubMap.set(`${Number(s.assignment_id)}:${Number(s.student_id)}`, s);
+  }
+
+  const groupIdByAsgnStudent = new Map();
+  const membersByGroupId = new Map();
+  for (const gm of groupMemRes.rows) {
+    const gid = Number(gm.group_id);
+    groupIdByAsgnStudent.set(`${Number(gm.assignment_id)}:${Number(gm.student_id)}`, gid);
+    if (!membersByGroupId.has(gid)) membersByGroupId.set(gid, []);
+    membersByGroupId.get(gid).push({
+      student_id: Number(gm.student_id),
+      email: String(gm.email || '').trim().toLowerCase(),
+      name: gm.name,
+      roll_no: gm.roll_no || null,
+    });
+  }
+
   let updatedMarks = 0;
   let skippedCells = 0;
   const studentsMatched = new Set();
   const warnings = [];
+  const pendingNotifications = [];
+  const graderRoleLabel = perms?.is_ta ? 'TA' : 'Professor';
 
   await withTransaction(db, async (tx) => {
     for (const rawEntry of entries) {
@@ -374,8 +427,19 @@ async function upsertMarksEntries({ db, offeringId, gradedByName, entries, perms
         continue;
       }
 
+      const rawMarkVal = rawEntry.marks_obtained;
+      if (
+        rawMarkVal === '' ||
+        rawMarkVal === null ||
+        rawMarkVal === undefined ||
+        String(rawMarkVal).trim() === ''
+      ) {
+        skippedCells++;
+        continue;
+      }
+
       const maxMarks = Number(asgn.max_marks || 100);
-      const numericMarks = Number(rawEntry.marks_obtained);
+      const numericMarks = Number(rawMarkVal);
       if (!Number.isFinite(numericMarks) || numericMarks < 0 || numericMarks > maxMarks) {
         skippedCells++;
         if (warnings.length < 10) {
@@ -392,39 +456,134 @@ async function upsertMarksEntries({ db, offeringId, gradedByName, entries, perms
         ? String(rawEntry.feedback ?? '').trim() || null
         : null;
 
-      await tx.query(
-        `INSERT INTO assignment_submissions (
-           assignment_id, student_id, student_name, student_email, student_roll_no,
-           submission_url, upload_mode, file_name,
-           marks_obtained, feedback, graded_by_name, graded_at, submitted_at, updated_at
-         ) VALUES (
-           $1, $2, $3, $4, $5,
-           'excel://marks-sheet', 'EXCEL_SHEET', 'Evaluated via Faculty Marks Sheet',
-           $6, $7, $8, NOW(), NOW(), NOW()
-         )
-         ON CONFLICT (assignment_id, student_id) DO UPDATE SET
-           marks_obtained = EXCLUDED.marks_obtained,
-           feedback = CASE WHEN $9::boolean THEN EXCLUDED.feedback ELSE assignment_submissions.feedback END,
-           graded_by_name = EXCLUDED.graded_by_name,
-           graded_at = NOW(),
-           updated_at = NOW()`,
-        [
-          aid,
-          resolvedStudentId,
-          enr.student_name || fallbackUser?.name || canonicalEmail.split('@')[0],
-          canonicalEmail,
-          enr.roll_no || fallbackUser?.roll_no || null,
-          roundedMarks,
-          feedbackVal,
-          gradedByName || 'Course Faculty',
-          hasFeedback,
-        ]
-      );
+      const primaryExisting = existingSubMap.get(`${aid}:${resolvedStudentId}`);
+      const activeGroupId =
+        asgn.is_group_assignment
+          ? primaryExisting?.group_id || groupIdByAsgnStudent.get(`${aid}:${resolvedStudentId}`) || null
+          : null;
+
+      const targetsToUpsert =
+        activeGroupId && membersByGroupId.has(Number(activeGroupId))
+          ? membersByGroupId.get(Number(activeGroupId))
+          : [
+              {
+                student_id: resolvedStudentId,
+                email: canonicalEmail,
+                name: enr.student_name || fallbackUser?.name || canonicalEmail.split('@')[0],
+                roll_no: enr.roll_no || fallbackUser?.roll_no || null,
+              },
+            ];
+
+      for (const targetStudent of targetsToUpsert) {
+        const subKey = `${aid}:${targetStudent.student_id}`;
+        const prevSub = existingSubMap.get(subKey);
+        const oldMarks =
+          prevSub?.marks_obtained !== null && prevSub?.marks_obtained !== undefined
+            ? Number(prevSub.marks_obtained)
+            : null;
+
+        const upsertRes = await tx.query(
+          `INSERT INTO assignment_submissions (
+             assignment_id, student_id, student_name, student_email, student_roll_no,
+             submission_url, upload_mode, file_name,
+             marks_obtained, feedback, graded_by_name, graded_at, submitted_at, updated_at, group_id
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             'excel://marks-sheet', 'EXCEL_SHEET', 'Evaluated via Faculty Marks Sheet',
+             $6, $7, $8, NOW(), NOW(), NOW(), $10
+           )
+           ON CONFLICT (assignment_id, student_id) DO UPDATE SET
+             marks_obtained = EXCLUDED.marks_obtained,
+             feedback = CASE WHEN $9::boolean THEN EXCLUDED.feedback ELSE assignment_submissions.feedback END,
+             graded_by_name = EXCLUDED.graded_by_name,
+             graded_at = NOW(),
+             updated_at = NOW(),
+             group_id = COALESCE(assignment_submissions.group_id, EXCLUDED.group_id)
+           RETURNING id`,
+          [
+            aid,
+            targetStudent.student_id,
+            targetStudent.name || canonicalEmail.split('@')[0],
+            targetStudent.email || canonicalEmail,
+            targetStudent.roll_no || null,
+            roundedMarks,
+            feedbackVal,
+            gradedByName || 'Course Faculty',
+            hasFeedback,
+            activeGroupId,
+          ]
+        );
+
+        const savedSubId = upsertRes.rows[0]?.id ? Number(upsertRes.rows[0].id) : prevSub?.id || null;
+        existingSubMap.set(subKey, {
+          id: savedSubId,
+          assignment_id: aid,
+          student_id: targetStudent.student_id,
+          marks_obtained: roundedMarks,
+          group_id: activeGroupId,
+        });
+
+        if (graderId && oldMarks !== roundedMarks) {
+          await tx.query(
+            `INSERT INTO grading_audit_logs (offering_id, assignment_id, submission_id, student_id, grader_id, grader_name, grader_role, old_marks, new_marks, source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'EXCEL_BULK')`,
+            [
+              offeringId,
+              aid,
+              savedSubId,
+              targetStudent.student_id,
+              graderId,
+              gradedByName || 'Course Faculty',
+              graderRoleLabel,
+              oldMarks,
+              roundedMarks,
+            ]
+          );
+        }
+
+        if (asgn.grades_published !== false && oldMarks !== roundedMarks) {
+          pendingNotifications.push({
+            userId: targetStudent.student_id,
+            email: targetStudent.email || canonicalEmail,
+            studentName: targetStudent.name || 'Student',
+            assignmentTitle: asgn.title,
+            marks: roundedMarks,
+            maxMarks,
+            feedback: hasFeedback ? feedbackVal : null,
+          });
+        }
+      }
 
       updatedMarks++;
       studentsMatched.add(canonicalEmail);
     }
   });
+
+  if (pendingNotifications.length > 0) {
+    const cCode = offMeta?.courseCode || 'COURSE';
+    const cName = offMeta?.courseName || 'Classroom';
+    const appOrigin = resolveFrontendAppUrl();
+    for (const n of pendingNotifications) {
+      await notifyUser({
+        db,
+        userId: n.userId,
+        email: n.email,
+        offeringId,
+        type: 'SUBMISSION_GRADED',
+        title: `${cCode}: Graded — ${n.assignmentTitle}`,
+        body: `Score recorded: ${n.marks}/${n.maxMarks}${n.feedback ? `. Feedback: ${n.feedback}` : ''}`,
+        linkPath: `/classroom/${offeringId}?tab=tcs_gradebook`,
+        emailSubject: `[${cCode}] Marks Updated: ${n.assignmentTitle}`,
+        emailHtml: renderNotificationEmailHtml({
+          courseLabel: `${cCode} · ${cName}`,
+          heading: `Marks Recorded: ${n.assignmentTitle}`,
+          body: `Hi ${n.studentName},\n\nYour marks were updated by ${gradedByName || 'Course Faculty'}.\nScore: ${n.marks} / ${n.maxMarks}${n.feedback ? `\nFeedback: ${n.feedback}` : ''}`,
+          ctaLabel: 'Open Gradebook',
+          ctaUrl: `${appOrigin}/classroom/${offeringId}?tab=tcs_gradebook`,
+        }),
+      });
+    }
+  }
 
   return {
     updated_marks: updatedMarks,
@@ -467,6 +626,10 @@ router.get('/classroom/offerings/:id/marks-workbook.xlsx', requireAuth, async (r
     : null;
   const requestedSection = req.query.section ? normalizeSectionName(req.query.section) : 'ALL';
   const filterBySection = Boolean(requestedSection && requestedSection !== 'ALL');
+  if (filterBySection && !canStaffAccessSection(perms, requestedSection)) {
+    res.status(403).json({ detail: `Read-only: you are not assigned to ${requestedSection}.` });
+    return;
+  }
 
   const [enrRes, asgnRes, subRes] = await Promise.all([
     filterBySection
@@ -485,13 +648,17 @@ router.get('/classroom/offerings/:id/marks-workbook.xlsx', requireAuth, async (r
       requestedAssignmentId ? [offeringId, requestedAssignmentId] : [offeringId]
     ),
     db.query(
-      `SELECT s.* FROM assignment_submissions s
+      `SELECT s.id, s.assignment_id, s.student_id, s.student_email, s.marks_obtained, s.feedback, s.graded_at
+       FROM assignment_submissions s
        JOIN classroom_assignments a ON a.id = s.assignment_id
        WHERE a.offering_id = $1`,
       [offeringId]
     ),
   ]);
 
+  const scopedEnrollments = enrRes.rows.filter((e) =>
+    canStaffAccessSection(perms, e.section || 'Sec A')
+  );
   const assignments =
     !requestedAssignmentId && filterBySection
       ? asgnRes.rows.filter((a) => canStudentViewTargets(requestedSection, a.target_sections))
@@ -516,7 +683,7 @@ router.get('/classroom/offerings/:id/marks-workbook.xlsx', requireAuth, async (r
       `[A${a.id}] Marks (Max ${Number(a.max_marks || 100)})`,
       'Feedback',
     ];
-    rows = enrRes.rows.map((e) => {
+    rows = scopedEnrollments.map((e) => {
       const sub = subMap.get(`${Number(a.id)}:${String(e.student_email || '').toLowerCase()}`);
       const markVal =
         sub && sub.marks_obtained !== null && sub.marks_obtained !== undefined
@@ -545,7 +712,7 @@ router.get('/classroom/offerings/:id/marks-workbook.xlsx', requireAuth, async (r
       'Total_Max',
       'Percentage',
     ];
-    rows = enrRes.rows.map((e) => {
+    rows = scopedEnrollments.map((e) => {
       let total = 0;
       const markCells = assignments.map((a) => {
         const sub = subMap.get(`${Number(a.id)}:${String(e.student_email || '').toLowerCase()}`);
@@ -597,6 +764,7 @@ router.get('/classroom/offerings/:id/marks-workbook.xlsx', requireAuth, async (r
 router.post(
   '/classroom/offerings/:id/marks-upload',
   requireAuth,
+  uploadLimiter,
   rosterUpload.single('file'),
   async (req, res) => {
     const db = await getDb();
@@ -627,6 +795,10 @@ router.post(
 
     if (!parsed.headers.length || !parsed.rows.length) {
       res.status(400).json({ detail: 'No student rows found inside the uploaded marksheet.' });
+      return;
+    }
+    if (parsed.rows.length > 500) {
+      res.status(400).json({ detail: 'Maximum 500 student rows per marksheet upload.' });
       return;
     }
 
@@ -745,11 +917,16 @@ router.post(
       res.status(400).json({ detail: 'No numeric marks found inside the uploaded spreadsheet.' });
       return;
     }
+    if (entries.length > 2000) {
+      res.status(400).json({ detail: 'Maximum 2000 mark cells per upload batch.' });
+      return;
+    }
 
     const summary = await upsertMarksEntries({
       db,
       offeringId,
       gradedByName: req.user.name,
+      graderId: req.user.id,
       entries,
       perms,
     });
@@ -802,6 +979,7 @@ router.post('/classroom/offerings/:id/marks-bulk', requireAuth, async (req, res)
     db,
     offeringId,
     gradedByName: req.user.name,
+    graderId: req.user.id,
     entries,
     perms,
   });

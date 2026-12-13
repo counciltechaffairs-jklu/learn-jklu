@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { ScrollProgressBar } from '@/components/animations/MotionPrimitives';
 import GlobalNavbar from '@/components/layout/GlobalNavbar';
+import CinematicPageBanner from '@/components/layout/CinematicPageBanner';
 import { ReleaseCourseModal } from '@/components/classroom/ReleaseCourseModal';
 import Footer from '@/components/layout/Footer';
 import { DimensionalTitleBlock } from '@/components/dimensional/DimensionalKit';
@@ -182,7 +183,11 @@ const FacultyDirectoryPage: React.FC = () => {
   const [showReleaseCourseModal, setShowReleaseCourseModal] = useState(false);
 
   const isProfessorOrAdmin = Boolean(
-    user && (user.is_admin || user.admin_role === 'professor' || user.admin_role === 'full_admin')
+    user &&
+      (user.is_admin ||
+        user.is_professor ||
+        user.admin_role === 'professor' ||
+        user.admin_role === 'full_admin')
   );
 
   const fetchDirectory = async () => {
@@ -525,7 +530,7 @@ const FacultyDirectoryPage: React.FC = () => {
               setSelectedFacultyModal(prof);
             }
           }}
-          className="relative group hover-lift dw-crosshair-card h-full rounded-2xl overflow-hidden border border-[#DDD8CE] bg-white shadow-[0_6px_26px_rgba(10,10,12,0.04)] hover:border-[#896ABD] transition-[border-color,transform] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] flex flex-col justify-between cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#896ABD]"
+          className="relative group hover-lift h-full rounded-[16px] overflow-hidden border border-[#E5E2DC] bg-white hover:border-[#0F0F10] transition-colors flex flex-col justify-between cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E04F33]"
         >
           <FacultyCardPatternArt
             styleId={cardStyle.id}
@@ -687,17 +692,16 @@ const FacultyDirectoryPage: React.FC = () => {
                 </div>
               )}
 
-              {/* Uniform Specialization Slot */}
-              <div className="min-h-[28px] flex items-center">
+              {/* Specialization */}
+              <div className="min-h-[24px] flex items-center">
                 {prof.specialization ? (
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#896ABD]/10 border border-[#896ABD]/25 text-xs font-medium text-[#5B3B96] max-w-full">
-                    <Sparkles className="w-3 h-3 shrink-0" />
-                    <span className="truncate">{prof.specialization}</span>
-                  </div>
+                  <p className="text-[13px] font-medium text-[#0F0F10] truncate">
+                    {prof.specialization}
+                  </p>
                 ) : (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#FAF9F6] border border-[#E5E2DC] text-[11px] font-mono-tabular text-[#6A6862]">
+                  <p className="text-[12px] font-mono-tabular text-[#5C5B57]">
                     School of {prof.school} · Academic Faculty
-                  </span>
+                  </p>
                 )}
               </div>
 
@@ -752,7 +756,7 @@ const FacultyDirectoryPage: React.FC = () => {
     return (
       <article
         key={prof.user_id}
-        className="relative group hover-lift dw-crosshair-card rounded-2xl overflow-hidden border border-[#DDD8CE] bg-white shadow-[0_6px_26px_rgba(10,10,12,0.04)] hover:border-[#896ABD] transition-[border-color,transform] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] flex flex-col"
+        className="relative group hover-lift rounded-[16px] overflow-hidden border border-[#E5E2DC] bg-white hover:border-[#0F0F10] transition-colors flex flex-col"
       >
         {/* Pure Vector Top-Right Corner Design with Decreasing Transparency (No Gradient Fill / No Top Line) */}
         <FacultyCardPatternArt
@@ -995,13 +999,24 @@ const FacultyDirectoryPage: React.FC = () => {
                       </p>
                     </div>
 
-                    <Link
-                      to={`/past-papers?q=${encodeURIComponent(c.course_code)}`}
-                      className="px-3 py-1.5 rounded-lg border border-[#DDD8CE] bg-white hover:border-[#E04F33] hover:bg-[#E04F33] hover:text-white text-[#0A0A0C] text-xs font-semibold inline-flex items-center gap-1 transition-colors shrink-0 shadow-xs"
-                    >
-                      <span>Past Papers</span>
-                      <ArrowUpRight className="w-3.5 h-3.5" />
-                    </Link>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {c.offering_id && (
+                        <Link
+                          to={`/classroom/${c.offering_id}`}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#0A0A0C] hover:bg-[#896ABD] text-white text-xs font-semibold inline-flex items-center gap-1 transition-colors shadow-xs"
+                        >
+                          <span>Classroom</span>
+                          <ArrowUpRight className="w-3.5 h-3.5" />
+                        </Link>
+                      )}
+                      <Link
+                        to={`/past-papers?q=${encodeURIComponent(c.course_code)}`}
+                        className="px-3 py-1.5 rounded-lg border border-[#DDD8CE] bg-white hover:border-[#E04F33] hover:bg-[#E04F33] hover:text-white text-[#0A0A0C] text-xs font-semibold inline-flex items-center gap-1 transition-colors shrink-0 shadow-xs"
+                      >
+                        <span>Past Papers</span>
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                      </Link>
+                    </div>
                   </div>
 
                   {/* Expanded Details: Co-Instructors & Public TA Contacts (Zero Time Strings) */}
@@ -1076,17 +1091,56 @@ const FacultyDirectoryPage: React.FC = () => {
     <div className="relative min-h-screen flex flex-col bg-transparent text-[#0A0A0C] dark:text-[#F5F4F0] selection:bg-[#E04F33] selection:text-white overflow-x-hidden">
       <ScrollProgressBar />
 
-      {/* Unified Global Navigation Bar */}
+      {/* Unified Global Navigation Bar (Transparent Zero-Blur over Cinematic Banner) */}
       <GlobalNavbar />
+
+      {/* Compact 2D Anime Academic Colonnade Ambient Banner */}
+      <CinematicPageBanner
+        videoSrc="/hero/jklu-faculty-banner.mp4"
+        posterSrc="/hero/jklu-faculty-banner-poster.jpg"
+        objectPosition="center 44%"
+        ariaLabel="JKLU terracotta and sandstone academic block colonnade and sunlit courtyard"
+        title="Faculty &amp; Teaching Assistants"
+        subtitle={`${facultyList.length} faculty · ${uniqueCoursesCount} courses. Find professors, specialization areas, and TA contacts.`}
+        actions={
+          isProfessorOrAdmin ? (
+            <>
+              <button
+                type="button"
+                onClick={openMyProfileEditor}
+                className="inline-flex items-center gap-2 h-10 px-4 rounded-[10px] text-[13px] font-medium border border-white/25 bg-black/45 text-[#FAF8F4] hover:bg-black/65 transition-colors"
+              >
+                <Edit3 className="w-4 h-4" />
+                <span>Edit My Profile</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowReleaseCourseModal(true)}
+                className="inline-flex items-center gap-2 h-10 px-4 rounded-[10px] text-[13px] font-medium bg-[#FAF8F4] text-[#0F0F10] hover:bg-[#E04F33] hover:text-white transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Release Classroom</span>
+              </button>
+            </>
+          ) : (
+            <div className="hidden sm:inline-flex items-center gap-2 px-3 py-1.5 rounded-[10px] bg-black/45 text-[#FAF8F4] border border-white/20 text-xs font-mono-tabular shrink-0">
+              <span>Quick search</span>
+              <kbd className="px-2 py-0.5 rounded bg-white/15 border border-white/20 text-white text-xs">
+                ⌘K
+              </kbd>
+            </div>
+          )
+        }
+      />
 
       {/* Main Content */}
       <main className="relative z-10 flex-1 max-w-[1680px] w-full mx-auto px-4 sm:px-6 lg:px-10 py-6 sm:py-8 space-y-6">
         {bannerMsg && (
           <div
-            className={`px-4 py-3 rounded-xl text-xs flex items-center justify-between backdrop-blur-md border ${
+            className={`px-4 py-3 rounded-[12px] text-xs flex items-center justify-between border ${
               bannerMsg.type === 'error'
-                ? 'bg-rose-500/10 border-rose-500/35 text-rose-800 dark:text-rose-300'
-                : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-300'
+                ? 'bg-rose-50 border-rose-200 text-rose-800'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-800'
             }`}
           >
             <div className="flex items-center gap-2">
@@ -1107,120 +1161,9 @@ const FacultyDirectoryPage: React.FC = () => {
           </div>
         )}
 
-        {/* Unified Editorial Command & Filter Console with Halo Artwork Backdrop */}
-        <section className="relative overflow-hidden rounded-2xl bg-white/95 border border-[#DDD8CE] shadow-[0_6px_28px_rgba(10,10,12,0.05)]">
-          {/* 3px Editorial Accent Hairline */}
-          <div className="h-[3px] w-full bg-gradient-to-r from-[#E04F33] via-[#896ABD] to-transparent relative z-20" />
-
-          {/* Soft Warm Wash + Delicate Constellation Vector Accent across Header */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 z-0"
-            style={{
-              background:
-                'radial-gradient(480px circle at 12% 18%, rgba(224,79,51,0.07), transparent 65%), radial-gradient(520px circle at 64% 10%, rgba(137,106,189,0.09), transparent 65%)',
-            }}
-          />
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 600 180"
-            className="pointer-events-none select-none hidden md:block absolute top-0 right-56 w-[460px] h-44 z-[1] opacity-70"
-          >
-            <path
-              d="M40 30 Q210 -10 380 80 T580 42"
-              stroke="#896ABD"
-              strokeOpacity="0.22"
-              strokeWidth="1.1"
-              fill="none"
-            />
-            <path
-              d="M90 110 Q270 30 470 120"
-              stroke="#E04F33"
-              strokeOpacity="0.18"
-              strokeWidth="1"
-              strokeDasharray="4 4"
-              fill="none"
-            />
-            <circle cx="220" cy="48" r="3" fill="#896ABD" fillOpacity="0.36" />
-            <circle cx="380" cy="80" r="4" fill="#E04F33" fillOpacity="0.34" />
-            <circle cx="470" cy="120" r="2.5" fill="#896ABD" fillOpacity="0.3" />
-          </svg>
-
-          {/* Dark-Shaded Constellation Artwork Strip with Halo Glow (Right Edge) */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none select-none hidden sm:block absolute inset-y-0 right-0 w-72 md:w-96 overflow-hidden z-0"
-            style={{
-              maskImage: 'linear-gradient(to left, black 48%, transparent 100%)',
-              WebkitMaskImage: 'linear-gradient(to left, black 48%, transparent 100%)',
-            }}
-          >
-            <div className="absolute inset-0 bg-[#12121A]" />
-            <img
-              src="/illustrations/network-abstract.jpg"
-              alt=""
-              className="w-full h-full object-cover opacity-80"
-            />
-            <div
-              className="absolute inset-0"
-              style={{
-                background:
-                  'radial-gradient(circle at 78% 28%, rgba(137,106,189,0.44), transparent 56%), radial-gradient(circle at 58% 78%, rgba(224,79,51,0.34), transparent 58%), linear-gradient(90deg, rgba(255,255,255,0.96) 0%, rgba(18,18,26,0.56) 44%, rgba(18,18,26,0.32) 100%)',
-              }}
-            />
-          </div>
-
-          <div className="relative z-10 p-6 sm:p-8 space-y-6">
-          <DimensionalTitleBlock
-            dwgNo="JKLU-FAC-03"
-            scope="FACULTY & TA DIRECTORY"
-            cells={[
-              { label: 'PROFILES', value: String(facultyList.length) },
-              { label: 'COURSES', value: String(uniqueCoursesCount) },
-            ]}
-          />
-          {/* Header Row */}
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-            <div>
-              <span className="font-mono-tabular text-xs uppercase tracking-wider text-[#E04F33] font-semibold">
-                JKLU DIRECTORY · {facultyList.length} FACULTY · {uniqueCoursesCount} COURSES
-              </span>
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mt-1 text-[#0A0A0C]">
-                Faculty
-              </h1>
-              <p className="text-sm sm:text-base text-[#353430] mt-1.5 max-w-2xl">
-                Find professors, specialization areas, courses taught, and open any faculty card for full details &amp; TA contacts.
-              </p>
-            </div>
-
-            {isProfessorOrAdmin ? (
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={openMyProfileEditor}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold border border-[#DDD8CE] bg-white/95 text-[#0A0A0C] hover:border-[#0A0A0C] shadow-sm transition-colors"
-                >
-                  <Edit3 className="w-4 h-4 text-[#896ABD]" />
-                  <span>Edit My Profile</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowReleaseCourseModal(true)}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-[#E04F33] text-white hover:opacity-95 shadow-sm transition-opacity"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Release Classroom</span>
-                </button>
-              </div>
-            ) : (
-              <div className="hidden sm:inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#12121A]/90 text-[#F5F4F0] border border-white/15 shadow-[0_0_20px_rgba(137,106,189,0.35)] text-xs sm:text-sm font-mono-tabular shrink-0">
-                <span>Quick search</span>
-                <kbd className="px-2 py-0.5 rounded bg-white/15 border border-white/20 text-white text-xs">
-                  ⌘K
-                </kbd>
-              </div>
-            )}
-          </div>
+        {/* Focused Search & School/Programme Filter Console */}
+        <section className="relative overflow-hidden rounded-[16px] bg-white border border-[#E5E2DC]">
+          <div className="relative z-10 p-5 sm:p-6 space-y-5">
 
           {/* Search Input Box */}
           <div className="relative">
@@ -2144,13 +2087,24 @@ const FacultyDirectoryPage: React.FC = () => {
                                 <span className="font-medium">{c.role_label}</span>
                               </p>
                             </div>
-                            <Link
-                              to={`/past-papers?q=${encodeURIComponent(c.course_code)}`}
-                              className="px-3 py-1.5 rounded-lg border border-[#DDD8CE] bg-white hover:border-[#E04F33] hover:bg-[#E04F33] hover:text-white text-[#0A0A0C] text-xs font-semibold inline-flex items-center gap-1 transition-colors shrink-0"
-                            >
-                              <span>Past Papers</span>
-                              <ArrowUpRight className="w-3.5 h-3.5" />
-                            </Link>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {c.offering_id && (
+                                <Link
+                                  to={`/classroom/${c.offering_id}`}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#0A0A0C] hover:bg-[#896ABD] text-white text-xs font-semibold inline-flex items-center gap-1 transition-colors"
+                                >
+                                  <span>Classroom</span>
+                                  <ArrowUpRight className="w-3.5 h-3.5" />
+                                </Link>
+                              )}
+                              <Link
+                                to={`/past-papers?q=${encodeURIComponent(c.course_code)}`}
+                                className="px-3 py-1.5 rounded-lg border border-[#DDD8CE] bg-white hover:border-[#E04F33] hover:bg-[#E04F33] hover:text-white text-[#0A0A0C] text-xs font-semibold inline-flex items-center gap-1 transition-colors shrink-0"
+                              >
+                                <span>Past Papers</span>
+                                <ArrowUpRight className="w-3.5 h-3.5" />
+                              </Link>
+                            </div>
                           </div>
 
                           {c.co_instructors.length > 0 && (

@@ -19,6 +19,7 @@ interface User {
   year?: string;
   batch_year?: string;
   roll_no?: string;
+  email_verified?: boolean;
   id_verified?: boolean;
   photo_path?: string;
 }

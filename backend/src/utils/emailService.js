@@ -1,5 +1,10 @@
 import { PUBLIC_BASE_URL } from '../config/env.js';
-import { canStudentViewTargets } from './sectionScope.js';
+import {
+  canStudentViewTargets,
+  parseSectionsList,
+  isUnrestrictedSections,
+  normalizeSectionName,
+} from './sectionScope.js';
 
 const RESEND_ENDPOINT = 'https://api.resend.com/emails';
 
@@ -10,7 +15,7 @@ export function resolveFrontendAppUrl() {
   if (PUBLIC_BASE_URL.includes('localhost') || PUBLIC_BASE_URL.includes('127.0.0.1')) {
     return 'http://localhost:3000';
   }
-  return 'https://exam-quiz-portal-lib-jklu.vercel.app';
+  return 'https://learnjklu.vercel.app';
 }
 
 function escapeHtml(str) {
@@ -116,9 +121,12 @@ export async function sendResendEmail({
     return { ok: false, status: 'SKIPPED_NO_KEY' };
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 4000);
   try {
     const resp = await fetch(RESEND_ENDPOINT, {
       method: 'POST',
+      signal: controller.signal,
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
@@ -165,7 +173,29 @@ export async function sendResendEmail({
       errorDetail: errMsg,
     });
     return { ok: false, status: 'FAILED', error: errMsg };
+  } finally {
+    clearTimeout(timeoutId);
   }
+}
+
+async function sendBatchedResendEmails(emails, builder, concurrency = 5) {
+  const queue = Array.from(emails);
+  const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+    while (queue.length > 0) {
+      const to = queue.shift();
+      if (!to) continue;
+      await builder(to).catch(() => {});
+    }
+  });
+  await Promise.allSettled(workers);
+}
+
+function staffSectionsMatchTargets(staffSectionsRaw, targetSections) {
+  const targets = parseSectionsList(targetSections, ['ALL']);
+  const staffSecs = parseSectionsList(staffSectionsRaw, ['ALL']);
+  if (isUnrestrictedSections(staffSecs) || targets.includes('ALL')) return true;
+  const staffSet = new Set(staffSecs.map((s) => normalizeSectionName(s).toLowerCase()));
+  return targets.some((t) => staffSet.has(normalizeSectionName(t).toLowerCase()));
 }
 
 export async function notifyUser({
@@ -220,7 +250,7 @@ export async function notifyUser({
           body: body || title,
           ctaUrl: dest.startsWith('http') ? dest : `${appOrigin}${dest}`,
         });
-      void sendResendEmail({
+      await sendResendEmail({
         db,
         to: targetEmail,
         subject: emailSubject,
@@ -235,8 +265,8 @@ export async function notifyUser({
 }
 
 /**
- * Sends in-app notifications + Resend emails to enrolled students (matching targetSections)
- * and optionally co-instructors. Runs non-blocking for emails.
+ * Sends in-app notifications + Resend emails to enrolled students (matching targetSections),
+ * co-instructors, and verified TAs matching targetSections.
  */
 export async function notifyCourseAudience({
   db,
@@ -252,7 +282,7 @@ export async function notifyCourseAudience({
 }) {
   if (!db || !offeringId) return;
   try {
-    const [enrRes, instRes] = await Promise.all([
+    const [enrRes, instRes, taRes] = await Promise.all([
       db.query(
         `SELECT ce.student_id, ce.student_email, ce.section, u.id AS resolved_uid
          FROM course_enrollments ce
@@ -261,10 +291,20 @@ export async function notifyCourseAudience({
         [offeringId]
       ),
       db.query(
-        `SELECT u.id AS user_id, u.email
+        `SELECT u.id AS user_id, u.email, ci.assigned_sections
          FROM course_instructors ci
          JOIN users u ON u.id = ci.professor_id
          WHERE ci.offering_id = $1`,
+        [offeringId]
+      ),
+      db.query(
+        `SELECT u.id AS user_id, u.email, ct.assigned_sections
+         FROM course_tas ct
+         JOIN users u ON (
+           u.id = ct.user_id
+           OR (u.email_verified = TRUE AND u.id_verified = TRUE AND LOWER(u.email) = LOWER(ct.public_email))
+         )
+         WHERE ct.offering_id = $1`,
         [offeringId]
       ),
     ]);
@@ -283,14 +323,15 @@ export async function notifyCourseAudience({
       }
     }
 
-    for (const inst of instRes.rows) {
-      const uid = Number(inst.user_id || 0);
+    for (const staff of [...instRes.rows, ...taRes.rows]) {
+      if (!staffSectionsMatchTargets(staff.assigned_sections, targetSections)) continue;
+      const uid = Number(staff.user_id || 0);
       if (actorUserId && uid === Number(actorUserId)) continue;
       if (uid) seenUserIds.add(uid);
-      if (inst.email) emailTargets.add(String(inst.email).trim().toLowerCase());
+      if (staff.email) emailTargets.add(String(staff.email).trim().toLowerCase());
     }
 
-    const destPath = linkPath || `/classroom?offeringId=${offeringId}`;
+    const destPath = linkPath || `/classroom/${offeringId}`;
     const uidArr = Array.from(seenUserIds);
     if (uidArr.length > 0) {
       await db.query(
@@ -319,9 +360,9 @@ export async function notifyCourseAudience({
           ctaUrl: destPath.startsWith('http') ? destPath : `${appOrigin}${destPath}`,
         });
 
-      const emails = Array.from(emailTargets);
-      void Promise.allSettled(
-        emails.map((to) =>
+      await sendBatchedResendEmails(
+        Array.from(emailTargets),
+        (to) =>
           sendResendEmail({
             db,
             to,
@@ -329,8 +370,8 @@ export async function notifyCourseAudience({
             html,
             offeringId,
             eventType,
-          })
-        )
+          }),
+        5
       );
     }
   } catch (err) {
@@ -348,28 +389,54 @@ export async function notifyCourseInstructors({
   excludeUserId = null,
   emailSubject = null,
   emailHtml = null,
+  section = null,
+  includeTAs = true,
 }) {
-  const instRes = await db.query(
-    `SELECT ci.professor_id, u.email
-     FROM course_instructors ci
-     LEFT JOIN users u ON u.id = ci.professor_id
-     WHERE ci.offering_id = $1`,
-    [Number(offeringId)]
-  );
-  const targets = instRes.rows.filter(
-    (inst) => excludeUserId == null || Number(inst.professor_id) !== Number(excludeUserId)
-  );
+  const [instRes, taRes] = await Promise.all([
+    db.query(
+      `SELECT ci.professor_id AS user_id, u.email, ci.assigned_sections
+       FROM course_instructors ci
+       LEFT JOIN users u ON u.id = ci.professor_id
+       WHERE ci.offering_id = $1`,
+      [Number(offeringId)]
+    ),
+    includeTAs
+      ? db.query(
+          `SELECT u.id AS user_id, u.email, ct.assigned_sections
+           FROM course_tas ct
+           JOIN users u ON (
+             u.id = ct.user_id
+             OR (u.email_verified = TRUE AND u.id_verified = TRUE AND LOWER(u.email) = LOWER(ct.public_email))
+           )
+           WHERE ct.offering_id = $1`,
+          [Number(offeringId)]
+        )
+      : Promise.resolve({ rows: [] }),
+  ]);
+
+  const targetSectionList = section ? [section] : ['ALL'];
+  const seen = new Set();
+  const targets = [];
+  for (const row of [...instRes.rows, ...taRes.rows]) {
+    const uid = Number(row.user_id || row.professor_id || 0);
+    if (!uid || seen.has(uid)) continue;
+    if (excludeUserId != null && uid === Number(excludeUserId)) continue;
+    if (section && !staffSectionsMatchTargets(row.assigned_sections, targetSectionList)) continue;
+    seen.add(uid);
+    targets.push({ ...row, user_id: uid });
+  }
+
   await Promise.all(
-    targets.map((inst) =>
+    targets.map((staff) =>
       notifyUser({
         db,
-        userId: inst.professor_id,
-        email: inst.email || null,
+        userId: staff.user_id,
+        email: staff.email || null,
         offeringId: Number(offeringId),
         type,
         title,
         body,
-        linkPath,
+        linkPath: linkPath || `/classroom/${offeringId}`,
         emailSubject,
         emailHtml,
       })

@@ -385,3 +385,81 @@ export async function checkRateLimitWindow(key, maxCount, windowSec) {
   existing.count += 1;
   return existing.count <= maxCount;
 }
+
+export async function incrementRateLimitCounter(key, windowMs) {
+  const fullKey = `jklu:rl:${key}`;
+  const windowSec = Math.max(1, Math.ceil(Number(windowMs || 60000) / 1000));
+
+  if (useUpstash) {
+    const r = await upstashCmd(['INCR', fullKey]);
+    if (r.ok && r.result !== null) {
+      const totalHits = Number(r.result);
+      let ttlMs = windowSec * 1000;
+      if (totalHits === 1) {
+        await upstashCmd(['PEXPIRE', fullKey, windowSec * 1000]);
+      } else {
+        const pttl = await upstashCmd(['PTTL', fullKey]);
+        if (pttl.ok && Number(pttl.result) > 0) ttlMs = Number(pttl.result);
+      }
+      return { totalHits, resetTime: new Date(Date.now() + ttlMs) };
+    }
+  } else if (await ensureTcpReady()) {
+    try {
+      const results = await redisClient.multi().incr(fullKey).pttl(fullKey).exec();
+      const totalHits = Number(results?.[0]?.[1] ?? 1);
+      let ttlMs = Number(results?.[1]?.[1] ?? -1);
+      if (totalHits === 1 || ttlMs < 0) {
+        ttlMs = windowSec * 1000;
+        await redisClient.pexpire(fullKey, ttlMs);
+      }
+      touchIdleTimer();
+      return { totalHits, resetTime: new Date(Date.now() + ttlMs) };
+    } catch {}
+  }
+
+  const now = Date.now();
+  if (localRateCounters.size > 5000) {
+    for (const [k, entry] of localRateCounters.entries()) {
+      if (now >= entry.expiresAt) localRateCounters.delete(k);
+    }
+  }
+  const existing = localRateCounters.get(fullKey);
+  if (!existing || now >= existing.expiresAt) {
+    const expiresAt = now + windowSec * 1000;
+    localRateCounters.set(fullKey, { count: 1, expiresAt });
+    return { totalHits: 1, resetTime: new Date(expiresAt) };
+  }
+  existing.count += 1;
+  return { totalHits: existing.count, resetTime: new Date(existing.expiresAt) };
+}
+
+export async function decrementRateLimitCounter(key) {
+  const fullKey = `jklu:rl:${key}`;
+  if (useUpstash) {
+    const r = await upstashCmd(['DECR', fullKey]);
+    if (r.ok) return;
+  } else if (await ensureTcpReady()) {
+    try {
+      await redisClient.decr(fullKey);
+      touchIdleTimer();
+      return;
+    } catch {}
+  }
+  const existing = localRateCounters.get(fullKey);
+  if (existing && existing.count > 0) {
+    existing.count -= 1;
+  }
+}
+
+export async function resetRateLimitCounter(key) {
+  const fullKey = `jklu:rl:${key}`;
+  localRateCounters.delete(fullKey);
+  if (useUpstash) {
+    await upstashCmd(['DEL', fullKey]);
+  } else if (await ensureTcpReady()) {
+    try {
+      await redisClient.del(fullKey);
+      touchIdleTimer();
+    } catch {}
+  }
+}

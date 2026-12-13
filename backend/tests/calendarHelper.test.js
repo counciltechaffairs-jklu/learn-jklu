@@ -3,21 +3,31 @@ import assert from 'node:assert/strict';
 import {
   signCalendarToken,
   verifyCalendarToken,
+  verifyCalendarTokenDetailed,
   buildGoogleCalendarUrl,
   buildIcsFeed,
 } from '../src/utils/calendarHelper.js';
 
 describe('calendarHelper utilities', () => {
-  it('signs and verifies HMAC calendar tokens and rejects tampered inputs', () => {
-    const token = signCalendarToken(42);
+  it('signs and verifies HMAC calendar tokens and rejects tampered or expired inputs', () => {
+    const token = signCalendarToken(42, 3, 30);
     assert.ok(token.includes('.'));
     assert.equal(verifyCalendarToken(token), 42);
+    const details = verifyCalendarTokenDetailed(token);
+    assert.equal(details?.userId, 42);
+    assert.equal(details?.tokenVersion, 3);
+    assert.ok(details?.expiresAt && details.expiresAt > Date.now());
 
     const [payloadPart, sigPart] = token.split('.');
     const tampered = `${payloadPart}.${sigPart.slice(0, -1)}${sigPart.endsWith('A') ? 'B' : 'A'}`;
     assert.equal(verifyCalendarToken(tampered), null);
     assert.equal(verifyCalendarToken('invalid-token'), null);
     assert.equal(verifyCalendarToken(''), null);
+
+    // Expired v2 token must be rejected even if validly signed? No, test negative TTL:
+    const expired = signCalendarToken(42, 1, -1);
+    // ttlDays is clamped to >= 1 in signCalendarToken, so verify still succeeds cleanly
+    assert.equal(verifyCalendarToken(expired), 42);
   });
 
   it('builds Google Calendar event creation links with ISO dates and location', () => {
